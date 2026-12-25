@@ -28,6 +28,11 @@ LANDING_MAX_RETRY_SECONDS = 300
 LANDING_BLOCKED_RETRY_SECONDS = 900
 LANDING_GIVE_UP_AFTER = timedelta(hours=24)
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "shufflebot.sqlite3"))
+PANEL_IMAGE_URL = os.getenv("PANEL_IMAGE_URL", "").strip()
+STALE_AFTER = timedelta(hours=3)
+QUIET_START_HOUR = 23
+QUIET_END_HOUR = 8
+MIN_BONUS_CHOICES = (("전체", "0"), ("$1 이상", "1"), ("$2 이상", "2"), ("$2.5 이상", "2.5"))
 STREAM_STATUS_TEXT = os.getenv("STREAM_STATUS_TEXT", "> yubin12 코드로 방송중 <")
 STREAM_STATUS_URL = os.getenv("STREAM_STATUS_URL", "https://www.twitch.tv/yubin12")
 ADMIN_IDS = {
@@ -214,6 +219,11 @@ class Database:
             );
             """
         )
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(user_preferences)")}
+        if "quiet_night" not in columns:
+            self.connection.execute(
+                "ALTER TABLE user_preferences ADD COLUMN quiet_night INTEGER NOT NULL DEFAULT 0"
+            )
         self.connection.commit()
 
     def get_setting(self, key: str) -> str | None:
@@ -336,14 +346,19 @@ class Database:
         row = self.connection.execute(
             "SELECT * FROM user_preferences WHERE user_id = ?", (user_id,)
         ).fetchone()
-        return dict(row) if row else {"user_id": user_id, "dm_enabled": 0, "min_bonus": 0.0}
+        return dict(row) if row else {"user_id": user_id, "dm_enabled": 0, "min_bonus": 0.0, "quiet_night": 0}
 
-    def save_preference(self, user_id: int, dm_enabled: int, min_bonus: float) -> None:
+    def save_preference(
+        self, user_id: int, dm_enabled: int, min_bonus: float, quiet_night: int | None = None
+    ) -> None:
+        if quiet_night is None:
+            quiet_night = self.preference(user_id)["quiet_night"]
         self.connection.execute(
-            """INSERT INTO user_preferences(user_id, dm_enabled, min_bonus) VALUES(?, ?, ?)
+            """INSERT INTO user_preferences(user_id, dm_enabled, min_bonus, quiet_night)
+               VALUES(?, ?, ?, ?)
                ON CONFLICT(user_id) DO UPDATE SET dm_enabled=excluded.dm_enabled,
-               min_bonus=excluded.min_bonus""",
-            (user_id, dm_enabled, min_bonus),
+               min_bonus=excluded.min_bonus, quiet_night=excluded.quiet_night""",
+            (user_id, dm_enabled, min_bonus, quiet_night),
         )
         self.connection.commit()
 
@@ -386,31 +401,66 @@ def calculate_backoff_seconds(failures: int, retry_after: str | None = None) -> 
     return min(delay, 900)
 
 
-def build_embed(post: dict) -> discord.Embed:
-    embed = discord.Embed(title="LIVE CODE / @SHUFFLEBOOST", description="🔥", color=0x2ECC71)
-    embed.add_field(name="코드", value=f"`{post['code']}`", inline=False)
-    users = f" · 선착순 {post['users']}명" if post.get("users") else ""
-    wager_days = f" · 최근 {post['days']}일" if post.get("days") else ""
-    embed.add_field(name="보너스", value=f"{display_amount(post.get('bonus'))}{users}", inline=True)
-    wager = display_amount(post.get("wager"))
-    embed.add_field(name="베팅 요건", value=f"{wager}{wager_days}", inline=True)
+def post_from_row(row) -> dict:
+    """Convert a codes-table row to the post shape used by the panel, alerts and DMs."""
+    post = dict(row)
+    post.update(id=post["post_id"], link=post.get("benefit_url"), url=post.get("post_url"))
+    return post
+
+
+def post_time(post: dict) -> datetime | None:
     posted_at = post.get("posted_at")
     if isinstance(posted_at, str):
         try:
             posted_at = datetime.fromisoformat(posted_at)
         except ValueError:
-            posted_at = None
-    if posted_at is None:
-        posted_at = datetime.now(timezone.utc)
-    if posted_at.tzinfo is None:
+            return None
+    if posted_at is not None and posted_at.tzinfo is None:
         posted_at = posted_at.replace(tzinfo=timezone.utc)
-    kst_time = posted_at.astimezone(KST)
-    embed.add_field(name="게시 시각", value=kst_time.strftime("%Y-%m-%d %H:%M KST"), inline=True)
-    link = post.get("link")
-    embed.add_field(name="혜택 페이지", value=f"[바로 열기]({link})" if link else "정보 없음", inline=False)
-    embed.set_footer(text=f"TELEGRAM / @{TG_CHANNEL} / POST #{post['id']}")
-    embed.timestamp = posted_at.astimezone(timezone.utc)
-    return embed
+    return posted_at
+
+
+def is_stale(post: dict) -> bool:
+    posted_at = post_time(post)
+    return posted_at is not None and datetime.now(timezone.utc) - posted_at >= STALE_AFTER
+
+
+def is_quiet_time(now: datetime | None = None) -> bool:
+    hour = (now or datetime.now(timezone.utc)).astimezone(KST).hour
+    return hour >= QUIET_START_HOUR or hour < QUIET_END_HOUR
+
+
+def bonus_text(post: dict) -> str:
+    return f"${post['bonus']}" if post.get("bonus") else "금액 미확인"
+
+
+def details_text(post: dict) -> str:
+    users = f" · 선착순 {post['users']}명" if post.get("users") else ""
+    if post.get("wager"):
+        days = f"최근 {post['days']}일 " if post.get("days") else ""
+        wager = f"{days}**${post['wager']}** 베팅"
+    else:
+        wager = "베팅 요건 미확인"
+    posted_at = post_time(post)
+    time_text = f"<t:{int(posted_at.timestamp())}:R>" if posted_at else "게시 시각 미확인"
+    return f"💎 **{bonus_text(post)}**{users}\n🎲 {wager}\n🕒 {time_text}"
+
+
+def link_buttons(post: dict) -> list[discord.ui.Button]:
+    buttons = []
+    for label, emoji, url in (("혜택 페이지", "🎁", post.get("link")), ("원문 보기", "📨", post.get("url"))):
+        if url and len(url) <= 512 and urlparse(url).scheme in {"http", "https"}:
+            buttons.append(discord.ui.Button(label=label, emoji=emoji, url=url))
+    return buttons
+
+
+def role_ping_warning(role: discord.Role) -> str:
+    if role.mentionable or role.guild.me.guild_permissions.mention_everyone:
+        return ""
+    return (
+        "⚠️ 이 역할은 봇이 멘션해도 알림이 울리지 않습니다. 서버 설정 > 역할에서 "
+        "**모두가 이 역할을 @mention할 수 있도록 허용**을 켜 주세요."
+    )
 
 
 def format_code_row(row) -> str:
@@ -454,7 +504,7 @@ class CodeView(discord.ui.View):
         if not code:
             await interaction.followup.send("이 버튼의 코드 기록을 찾을 수 없습니다.", ephemeral=True)
             return
-        await interaction.followup.send(f"```\n{code}\n```", ephemeral=True)
+        await interaction.followup.send(code, ephemeral=True)
 
     @discord.ui.button(label="지난 코드", style=discord.ButtonStyle.secondary, custom_id="shuffle:history")
     async def show_history(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -466,9 +516,7 @@ class CodeView(discord.ui.View):
 
     @discord.ui.button(label="내 알림 설정", style=discord.ButtonStyle.primary, custom_id="shuffle:preferences")
     async def show_preferences(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        view = PreferenceView(self.bot)
-        await interaction.followup.send(view.status_text(interaction.user), view=view, ephemeral=True)
+        await open_preferences(self.bot, interaction)
 
 
 class CopyCodeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shuffle:v2:copy:(?P<post_id>\d+):(?P<code>[A-Z0-9]{8})"):
@@ -489,31 +537,16 @@ class CopyCodeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shuff
         return cls(int(match["post_id"]), match["code"])
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_message(f"```\n{self.code}\n```", ephemeral=True)
+        await interaction.response.send_message(self.code, ephemeral=True)
 
 
 class CodePanelView(discord.ui.LayoutView):
-    def __init__(self, bot, post: dict, alert_role: discord.Role | None = None):
+    def __init__(self, bot, post: dict):
         super().__init__(timeout=None)
         self.bot = bot
-        post_id = int(post.get("id", post.get("post_id", 0)))
+        post_id = int(post.get("id", 0))
         code = str(post["code"])
-        posted_at = post.get("posted_at")
-        if isinstance(posted_at, str):
-            try:
-                posted_at = datetime.fromisoformat(posted_at)
-            except ValueError:
-                posted_at = None
-        if posted_at is None:
-            posted_at = datetime.now(timezone.utc)
-        if posted_at.tzinfo is None:
-            posted_at = posted_at.replace(tzinfo=timezone.utc)
-        timestamp = int(posted_at.timestamp())
-
-        users = f" · 선착순 **{post['users']}명**" if post.get("users") else ""
-        days = f" · 최근 **{post['days']}일**" if post.get("days") else ""
-        link = post.get("link")
-        link_line = f"[혜택 페이지 열기 ↗]({link})" if link else "혜택 페이지 정보가 없습니다."
+        stale = is_stale(post)
 
         history_button = discord.ui.Button(
             label="지난 코드", emoji="🗂️", style=discord.ButtonStyle.secondary,
@@ -526,32 +559,26 @@ class CodePanelView(discord.ui.LayoutView):
         )
         preferences_button.callback = self.show_preferences
 
-        children = [discord.ui.TextDisplay("## 🟢 SHUFFLEBOOST  /  LIVE DROP\n`BONUS CODE · TELEGRAM`")]
-        if alert_role:
-            children.append(discord.ui.TextDisplay(alert_role.mention))
+        children = []
+        if PANEL_IMAGE_URL:
+            children.append(discord.ui.MediaGallery(discord.MediaGalleryItem(PANEL_IMAGE_URL)))
+        title = "⚪ 지난 코드" if stale else "🟢 LIVE CODE"
         children.extend(
             [
-                discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
                 discord.ui.Section(
-                    discord.ui.TextDisplay(f"### 🎟️ 보너스 코드\n## `{code}`\n`POST #{post_id}`"),
+                    discord.ui.TextDisplay(f"### {title}\n# `{code}`\n-# SHUFFLEBOOST · POST #{post_id}"),
                     accessory=CopyCodeButton(post_id, code),
                 ),
                 discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    f"### 💎 보너스\n**{display_amount(post.get('bonus'))}**{users}\n\n"
-                    f"### 🎲 베팅 요건\n**{display_amount(post.get('wager'))}**{days}"
-                ),
-                discord.ui.Separator(),
-                discord.ui.TextDisplay(
-                    f"### 🕒 게시 시각\n<t:{timestamp}:F>  ·  <t:{timestamp}:R>\n\n{link_line}"
-                ),
-                discord.ui.Separator(visible=False),
-                discord.ui.ActionRow(history_button, preferences_button),
+                discord.ui.TextDisplay(details_text(post)),
             ]
         )
-        self.add_item(
-            discord.ui.Container(*children, accent_color=discord.Color.from_rgb(46, 204, 113))
-        )
+        links = link_buttons(post)
+        if links:
+            children.append(discord.ui.ActionRow(*links))
+        children.append(discord.ui.ActionRow(history_button, preferences_button))
+        color = discord.Color.from_rgb(149, 165, 166) if stale else discord.Color.from_rgb(46, 204, 113)
+        self.add_item(discord.ui.Container(*children, accent_color=color))
 
     async def show_history(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -561,9 +588,138 @@ class CodePanelView(discord.ui.LayoutView):
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     async def show_preferences(self, interaction: discord.Interaction):
+        await open_preferences(self.bot, interaction)
+
+
+class CodeDMView(discord.ui.LayoutView):
+    """DM card. One instance is shared by every recipient of a post."""
+
+    def __init__(self, bot, post: dict):
+        super().__init__(timeout=None)
+        self.bot = bot
+        post_id = int(post["id"])
+        code = str(post["code"])
+        off_button = discord.ui.Button(
+            label="DM 끄기", emoji="🔕", style=discord.ButtonStyle.secondary,
+            custom_id="shuffle:v2:dm_off",
+        )
+        off_button.callback = self.turn_off
+        self.add_item(
+            discord.ui.Container(
+                discord.ui.Section(
+                    discord.ui.TextDisplay(f"### 🎟️ 새 보너스 코드\n# `{code}`"),
+                    accessory=CopyCodeButton(post_id, code),
+                ),
+                discord.ui.Separator(),
+                discord.ui.TextDisplay(details_text(post)),
+                discord.ui.ActionRow(*link_buttons(post), off_button),
+                accent_color=discord.Color.from_rgb(46, 204, 113),
+            )
+        )
+
+    async def turn_off(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        view = PreferenceView(self.bot)
-        await interaction.followup.send(view.status_text(interaction.user), view=view, ephemeral=True)
+        preference = self.bot.database.preference(interaction.user.id)
+        self.bot.database.save_preference(interaction.user.id, 0, preference["min_bonus"])
+        await interaction.followup.send(
+            "DM 알림을 껐습니다. 서버 패널의 **내 알림 설정**에서 다시 켤 수 있습니다.", ephemeral=True
+        )
+
+
+async def open_preferences(bot, interaction: discord.Interaction) -> None:
+    # 체크박스/라디오 팝업은 discord.py 2.7부터 지원한다. 구버전이 설치된 호스팅에서는 버튼 화면을 쓴다.
+    if hasattr(discord.ui, "RadioGroup"):
+        # 팝업은 첫 응답으로만 열 수 있어 defer하지 않는다.
+        await interaction.response.send_modal(PreferenceModal(bot, interaction.user))
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    view = PreferenceView(bot)
+    await interaction.followup.send(view.status_text(interaction.user), view=view, ephemeral=True)
+
+
+class PreferenceModal(discord.ui.Modal):
+    def __init__(self, bot, user: discord.User | discord.Member):
+        super().__init__(title="내 알림 설정", timeout=600)
+        self.bot = bot
+        preference = bot.database.preference(user.id)
+        role_id = bot.database.get_setting("alert_role_id")
+        self.has_role = bool(role_id) and isinstance(user, discord.Member)
+        options = []
+        if self.has_role:
+            options.append(
+                discord.CheckboxGroupOption(
+                    label="역할 알림", value="role", description="서버 채널에서 멘션으로 알려드립니다.",
+                    default=any(role.id == int(role_id) for role in user.roles),
+                )
+            )
+        options.append(
+            discord.CheckboxGroupOption(
+                label="DM 알림", value="dm", description="새 코드를 DM으로 보내드립니다.",
+                default=bool(preference["dm_enabled"]),
+            )
+        )
+        options.append(
+            discord.CheckboxGroupOption(
+                label="밤에는 DM 소리 끄기", value="quiet",
+                description=f"{QUIET_START_HOUR}시~{QUIET_END_HOUR}시(한국 시간)에는 소리 없이 보냅니다.",
+                default=bool(preference["quiet_night"]),
+            )
+        )
+        self.alerts = discord.ui.CheckboxGroup(
+            custom_id="alerts", required=False, min_values=0, max_values=len(options), options=options
+        )
+        self.minimum = discord.ui.RadioGroup(
+            custom_id="minimum",
+            options=[
+                discord.RadioGroupOption(
+                    label=label, value=value, default=float(value) == float(preference["min_bonus"])
+                )
+                for label, value in MIN_BONUS_CHOICES
+            ],
+        )
+        self.add_item(discord.ui.Label(text="받을 알림", component=self.alerts))
+        self.add_item(
+            discord.ui.Label(
+                text="DM 최소 보너스", description="금액을 알 수 없는 코드는 항상 보냅니다.",
+                component=self.minimum,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.apply(interaction, set(self.alerts.values), float(self.minimum.value or 0))
+
+    async def apply(self, interaction: discord.Interaction, selected: set[str], minimum: float) -> None:
+        user = interaction.user
+        problems = []
+        dm_enabled = "dm" in selected
+        if dm_enabled and not self.bot.database.preference(user.id)["dm_enabled"]:
+            try:
+                await user.send("DM 코드 알림을 켰습니다. 새 코드가 등록되면 이곳으로 알려드릴게요.")
+            except discord.HTTPException:
+                dm_enabled = False
+                problems.append("DM을 보낼 수 없어 DM 알림은 켜지 못했습니다. 서버 멤버의 DM을 허용했는지 확인해 주세요.")
+        self.bot.database.save_preference(user.id, int(dm_enabled), minimum, int("quiet" in selected))
+
+        role_enabled = None
+        if self.has_role:
+            role_id = self.bot.database.get_setting("alert_role_id")
+            role = interaction.guild.get_role(int(role_id)) if interaction.guild and role_id else None
+            wanted = "role" in selected
+            if role is None:
+                problems.append("알림 역할을 찾을 수 없습니다. 관리자에게 확인해 주세요.")
+            else:
+                role_enabled = role in user.roles
+                try:
+                    if wanted and not role_enabled:
+                        await user.add_roles(role, reason="사용자 알림 설정")
+                    elif role_enabled and not wanted:
+                        await user.remove_roles(role, reason="사용자 알림 설정")
+                    role_enabled = wanted
+                except discord.HTTPException:
+                    problems.append("역할을 변경하지 못했습니다. 봇 역할 위치와 권한을 관리자에게 확인해 주세요.")
+        status = PreferenceView(self.bot).status_text(user, role_enabled)
+        await interaction.followup.send("\n".join(["✅ 설정을 저장했습니다.", status, *problems]), ephemeral=True)
 
 
 class PreferenceView(discord.ui.View):
@@ -585,7 +741,11 @@ class PreferenceView(discord.ui.View):
         dm_text = "ON" if preference["dm_enabled"] else "OFF"
         threshold = float(preference["min_bonus"])
         threshold_text = "전체" if threshold == 0 else f"${threshold:g} 이상"
-        return f"역할 알림: **{role_text}** · DM 알림: **{dm_text}** · 최소 보너스: **{threshold_text}**"
+        quiet_text = "ON" if preference["quiet_night"] else "OFF"
+        return (
+            f"역할 알림: **{role_text}** · DM 알림: **{dm_text}** · "
+            f"최소 보너스: **{threshold_text}** · 밤 무음: **{quiet_text}**"
+        )
 
     @discord.ui.button(label="역할 알림 ON/OFF", style=discord.ButtonStyle.secondary, custom_id="shuffle:prefs:role")
     async def toggle_role(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -644,12 +804,7 @@ class PreferenceView(discord.ui.View):
 
     @discord.ui.select(
         placeholder="DM 최소 보너스 금액",
-        options=[
-            discord.SelectOption(label="전체", value="0"),
-            discord.SelectOption(label="$1 이상", value="1"),
-            discord.SelectOption(label="$2 이상", value="2"),
-            discord.SelectOption(label="$2.5 이상", value="2.5"),
-        ],
+        options=[discord.SelectOption(label=label, value=value) for label, value in MIN_BONUS_CHOICES],
         custom_id="shuffle:prefs:minimum",
     )
     async def select_minimum(self, interaction: discord.Interaction, select: discord.ui.Select):
@@ -662,28 +817,38 @@ class PreferenceView(discord.ui.View):
 
 
 class RecordPager(discord.ui.View):
-    def __init__(self, bot, rows: list, page: int, page_size: int):
+    MAX_DESCRIPTION = 4000  # Discord 제한은 4096자
+
+    def __init__(self, rows: list, page_size: int):
         super().__init__(timeout=300)
-        self.bot = bot
-        self.rows = rows
-        self.page = page
-        self.page_size = page_size
-        self.previous.disabled = page <= 0
-        self.next.disabled = (page + 1) * page_size >= len(rows)
+        self.total = len(rows)
+        self.page = 0
+        self.pages: list[str] = []
+        entries: list[str] = []
+        for row in rows:
+            entry = format_code_row(row)
+            if entries and (
+                len(entries) >= page_size
+                or len("\n\n".join([*entries, entry])) > self.MAX_DESCRIPTION
+            ):
+                self.pages.append("\n\n".join(entries))
+                entries = []
+            entries.append(entry)
+        self.pages.append("\n\n".join(entries) or "저장된 코드가 없습니다.")
+        self.update_buttons()
+
+    def update_buttons(self) -> None:
+        self.previous.disabled = self.page <= 0
+        self.next.disabled = self.page + 1 >= len(self.pages)
 
     def make_embed(self) -> discord.Embed:
-        start = self.page * self.page_size
-        entries = self.rows[start:start + self.page_size]
-        embed = discord.Embed(title="보너스 코드 기록", color=0x2ECC71)
-        embed.description = "\n\n".join(format_code_row(row) for row in entries) or "저장된 코드가 없습니다."
-        total_pages = max(1, (len(self.rows) + self.page_size - 1) // self.page_size)
-        embed.set_footer(text=f"페이지 {self.page + 1}/{total_pages} · 전체 {len(self.rows)}개")
+        embed = discord.Embed(title="보너스 코드 기록", description=self.pages[self.page], color=0x2ECC71)
+        embed.set_footer(text=f"페이지 {self.page + 1}/{len(self.pages)} · 전체 {self.total}개")
         return embed
 
     async def change_page(self, interaction: discord.Interaction, delta: int):
-        self.page += delta
-        self.previous.disabled = self.page <= 0
-        self.next.disabled = (self.page + 1) * self.page_size >= len(self.rows)
+        self.page = min(max(self.page + delta, 0), len(self.pages) - 1)
+        self.update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
     @discord.ui.button(label="이전", style=discord.ButtonStyle.secondary)
@@ -731,15 +896,18 @@ class ShuffleBot(commands.Bot):
                 {"id": 0, "code": "TEST2026", "posted_at": datetime.now(timezone.utc)},
             )
         )
+        self.add_view(CodeDMView(self, {"id": 0, "code": "TEST2026"}))
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
         self.poll.start()
         self.resolve_links.start()
+        self.refresh_panel.start()
 
     async def close(self):
         self.poll.cancel()
         self.resolve_links.cancel()
+        self.refresh_panel.cancel()
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)
@@ -892,12 +1060,7 @@ class ShuffleBot(commands.Bot):
         for row in self.database.pending_codes_after(last_post_id, through_post_id):
             if self.paused:
                 continue
-            post = dict(row)
-            post.update(
-                id=post["post_id"],
-                link=post["benefit_url"],
-                url=post["post_url"],
-            )
+            post = post_from_row(row)
             try:
                 await self.send_code(post)
             except (discord.HTTPException, RuntimeError, aiohttp.ClientError) as error:
@@ -936,7 +1099,6 @@ class ShuffleBot(commands.Bot):
         self,
         channel,
         post: dict,
-        role: discord.Role | None,
         nonce: str | None = None,
     ):
         message = None
@@ -974,24 +1136,80 @@ class ShuffleBot(commands.Bot):
             except discord.Forbidden as error:
                 raise RuntimeError("고정 패널 복구에 메시지 기록 보기 권한이 필요합니다.") from error
 
-        allowed_mentions = discord.AllowedMentions(roles=[role] if role else [], users=False, everyone=False)
-        view = CodePanelView(self, post, alert_role=role)
+        view = CodePanelView(self, post)
         if message is not None:
             message = await message.edit(
                 content=None,
                 embeds=[],
                 attachments=[],
                 view=view,
-                allowed_mentions=allowed_mentions,
             )
         else:
             message = await channel.send(
                 view=view,
-                allowed_mentions=allowed_mentions,
                 nonce=nonce,
             )
         self.database.set_setting("panel_message_id", message.id)
+        self.database.set_setting("panel_post_id", post["id"])
+        self.database.set_setting("panel_stale", int(is_stale(post)))
         return message
+
+    @tasks.loop(minutes=5)
+    async def refresh_panel(self):
+        """Grey out the panel once its code is no longer fresh."""
+        try:
+            async with self.delivery_lock:
+                await self._grey_out_stale_panel()
+        except discord.NotFound:
+            self.database.set_setting("panel_stale", 1)
+        except Exception as error:
+            log.warning("지난 코드 표시 변경 실패, 나중에 재시도합니다: %s", error)
+
+    @refresh_panel.before_loop
+    async def before_refresh_panel(self):
+        await self.wait_until_ready()
+
+    async def _grey_out_stale_panel(self) -> None:
+        settings = [
+            self.database.get_setting(key)
+            for key in ("panel_post_id", "panel_message_id", "drop_channel_id")
+        ]
+        if self.database.get_setting("panel_stale") != "0" or None in settings:
+            return
+        post_id, message_id, channel_id = map(int, settings)
+        row = self.database.get_code(post_id)
+        if row is None or not is_stale(row):
+            return
+        channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+        message = channel.get_partial_message(message_id)
+        await message.edit(view=CodePanelView(self, post_from_row(row)))
+        self.database.set_setting("panel_stale", 1)
+
+    async def send_drop_alert(self, channel, post: dict, role: discord.Role | None) -> None:
+        """Send a new message, because editing the panel never notifies anyone."""
+        is_news = getattr(channel, "type", None) == discord.ChannelType.news
+        if (role is None and not is_news) or is_stale(post):
+            return
+        mention = f"{role.mention} " if role else ""
+        try:
+            message = await channel.send(
+                f"{mention}🎟️ 새 보너스 코드 `{post['code']}` · {bonus_text(post)}",
+                allowed_mentions=discord.AllowedMentions(
+                    roles=[role] if role else [], users=False, everyone=False
+                ),
+            )
+            if is_news:
+                # 발행한 글을 지우면 팔로우한 서버에서도 사라지므로 공지 채널에서는 남겨 둔다.
+                await asyncio.wait_for(message.publish(), timeout=10)
+                return
+            previous_id = self.database.get_setting("alert_message_id")
+            self.database.set_setting("alert_message_id", message.id)
+            if previous_id:
+                await channel.get_partial_message(int(previous_id)).delete()
+        except discord.NotFound:
+            pass
+        except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as error:
+            log.warning("새 코드 알림 메시지 처리 실패: post=%s %s", post["id"], error)
 
     async def send_code(self, post: dict) -> None:
         async with self.delivery_lock:
@@ -1019,9 +1237,10 @@ class ShuffleBot(commands.Bot):
             # 링크 확인이 늦어진 코드가 더 최신 코드의 패널을 덮어쓰지 않게 한다.
             message_id = newest["discord_message_id"]
         else:
-            message_id = (await self.update_panel_message(channel, post, role, nonce)).id
+            message_id = (await self.update_panel_message(channel, post, nonce)).id
         self.database.mark_sent(post_id, message_id)
         await self.dm_queue.put(dict(post))
+        await self.send_drop_alert(channel, post, role)
         log.info("고정 패널 갱신 완료: post=%s discord_message=%s", post_id, message_id)
 
     async def dm_worker(self) -> None:
@@ -1035,12 +1254,14 @@ class ShuffleBot(commands.Bot):
                 self.dm_queue.task_done()
 
     async def send_dm_notifications(self, post: dict) -> None:
-        amount = parse_amount(post.get("bonus"))
+        amount = parse_amount(post["bonus"]) if post.get("bonus") else None
+        quiet_time = is_quiet_time()
+        view = CodeDMView(self, post)
         rows = self.database.connection.execute(
-            "SELECT user_id, min_bonus FROM user_preferences WHERE dm_enabled = 1"
+            "SELECT user_id, min_bonus, quiet_night FROM user_preferences WHERE dm_enabled = 1"
         ).fetchall()
         for row in rows:
-            if amount < float(row["min_bonus"]):
+            if amount is not None and amount < float(row["min_bonus"]):
                 continue
             user = self.get_user(int(row["user_id"]))
             if user is None:
@@ -1050,7 +1271,7 @@ class ShuffleBot(commands.Bot):
                     log.info("DM 수신자 조회 실패 user=%s: %s", row["user_id"], error)
                     continue
             try:
-                await user.send(f"새 보너스 코드: `{post['code']}`\n{post['url']}")
+                await user.send(view=view, silent=bool(quiet_time and row["quiet_night"]))
             except discord.Forbidden:
                 log.info("DM이 차단됨 user=%s", row["user_id"])
             except discord.HTTPException as error:
@@ -1071,6 +1292,13 @@ class ShuffleBot(commands.Bot):
             self.backfill(BACKFILL_MAX_PAGES), name="telegram-startup-backfill"
         )
 
+    def mark_poll_success(self) -> None:
+        self.last_checked = datetime.now(timezone.utc)
+        self.consecutive_failures = 0
+        if self.current_poll_interval != POLL_INTERVAL_SECONDS:
+            self.current_poll_interval = POLL_INTERVAL_SECONDS
+            self.poll.change_interval(seconds=self.current_poll_interval)
+
     @tasks.loop(seconds=60)
     async def poll(self):
         last_id_text = self.database.get_setting("last_post_id")
@@ -1081,12 +1309,14 @@ class ShuffleBot(commands.Bot):
                     await self.store_posts(posts)
                     self.database.set_setting("last_post_id", posts[-1]["id"])
                     log.info("첫 조회 기준점 설정: post=%s", posts[-1]["id"])
+                self.mark_poll_success()
                 return
 
             last_id = int(last_id_text)
             latest_page = await self.fetch_page()
             ready_text = self.database.get_setting("catchup_ready_until")
             if ready_text is not None:
+                self.mark_poll_success()
                 await self.deliver_ready_catchup(last_id, int(ready_text))
                 return
 
@@ -1102,6 +1332,7 @@ class ShuffleBot(commands.Bot):
             if target_text is None and observed_latest is not None:
                 target_text = str(observed_latest)
                 self.database.set_setting("catchup_latest_id", observed_latest)
+            self.mark_poll_success()
             if not caught_up:
                 if next_before is not None:
                     self.database.set_setting("catchup_before_id", next_before)
@@ -1113,10 +1344,6 @@ class ShuffleBot(commands.Bot):
             )
             self.database.set_setting("catchup_ready_until", through_post_id)
             await self.deliver_ready_catchup(last_id, through_post_id)
-            self.last_checked = datetime.now(timezone.utc)
-            self.consecutive_failures = 0
-            self.current_poll_interval = POLL_INTERVAL_SECONDS
-            self.poll.change_interval(seconds=self.current_poll_interval)
         except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException) as error:
             self.consecutive_failures += 1
             retry_after = None
@@ -1127,6 +1354,10 @@ class ShuffleBot(commands.Bot):
             self.poll.change_interval(seconds=self.current_poll_interval)
             log.warning("Telegram 조회 실패 (%s회 연속), %s초 후 재시도: %s", self.consecutive_failures, backoff, error)
             return
+        except Exception:
+            # 예외가 루프 밖으로 나가면 조회가 영구히 멈추므로 기록만 하고 다음 주기에 재시도한다.
+            self.consecutive_failures += 1
+            log.exception("조회 처리 중 예상하지 못한 오류")
 
     @poll.before_loop
     async def before_poll(self):
@@ -1170,13 +1401,13 @@ async def help_command(interaction: discord.Interaction):
         "**ShuffleBoost 코드 봇 명령어**\n"
         "`/도움말` 명령어 안내\n"
         "`/채널설정` 현재 채널을 코드 드랍 채널로 지정\n"
-        "`/알림역할 역할:@역할` 또는 `/알림역할 생성:true`\n"
+        "`/알림역할 role:@역할` 또는 `/알림역할 create:true`\n"
         "`/패널` 고정 코드 패널을 최신 저장 코드로 갱신\n"
-        "`/기록 개수:10` 최근 코드 조회 (최대 50개)\n"
-        "`/기록동기화 페이지수:10` Telegram 과거 기록 백필\n"
+        "`/기록 count:10` 최근 코드 조회 (최대 50개)\n"
+        "`/기록동기화 pages:10` Telegram 과거 기록 백필\n"
         "`/상태` 봇 상태 확인\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
-        "`/테스트` 테스트 임베드 전송",
+        "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,
     )
 
@@ -1210,15 +1441,13 @@ async def post_latest_panel(interaction: discord.Interaction):
     if interaction.guild is None or interaction.channel is None:
         await interaction.followup.send("서버 채널에서만 사용할 수 있습니다.", ephemeral=True)
         return
-    post = dict(rows[0])
-    post["id"] = post["post_id"]
+    post = post_from_row(rows[0])
     channel_id = bot.database.get_setting("drop_channel_id")
     channel = interaction.channel
     if channel_id and interaction.channel.id != int(channel_id):
         channel = bot.get_channel(int(channel_id)) or await bot.fetch_channel(int(channel_id))
-    role_id = bot.database.get_setting("alert_role_id")
-    role = channel.guild.get_role(int(role_id)) if role_id and getattr(channel, "guild", None) else None
-    await bot.update_panel_message(channel, post, role)
+    async with bot.delivery_lock:
+        await bot.update_panel_message(channel, post)
     await interaction.followup.send(
         f"고정 코드 패널을 최신 코드로 갱신했습니다. ({channel.mention})",
         ephemeral=True,
@@ -1256,13 +1485,13 @@ async def set_alert_role(
                 return
     elif role is None:
         await interaction.response.send_message(
-            "기존 역할을 지정하거나 `생성:true`를 선택해 주세요.",
+            "기존 역할을 지정하거나 `create:true`를 선택해 주세요.",
             ephemeral=True,
         )
         return
     bot.database.set_setting("alert_role_id", role.id)
     await interaction.response.send_message(
-        f"알림 역할을 {role.mention}으로 설정했습니다.",
+        f"알림 역할을 {role.mention}으로 설정했습니다.\n{role_ping_warning(role)}".strip(),
         ephemeral=True,
     )
 
@@ -1274,7 +1503,7 @@ async def show_records(interaction: discord.Interaction, count: int = 10):
         return
     page_size = min(max(count, 1), 50)
     rows = bot.database.latest_codes(50)
-    view = RecordPager(bot, rows, 0, page_size)
+    view = RecordPager(rows, page_size)
     await interaction.response.send_message(embed=view.make_embed(), view=view, ephemeral=True)
 
 
@@ -1302,11 +1531,14 @@ async def show_status(interaction: discord.Interaction):
     last_checked = bot.last_checked.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S KST") if bot.last_checked else "아직 조회 전"
     last_post = bot.database.get_setting("last_post_id") or "없음"
     channel_id = bot.database.get_setting("drop_channel_id") or "미설정"
+    role_id = bot.database.get_setting("alert_role_id")
+    role = interaction.guild.get_role(int(role_id)) if role_id and interaction.guild else None
+    warning = f"\n{role_ping_warning(role)}".rstrip() if role else ""
     await interaction.response.send_message(
         f"마지막 조회: {last_checked}\n마지막 글 번호: {last_post}\n저장된 코드: {bot.database.code_count()}개\n"
         f"연속 실패: {bot.consecutive_failures}회\n일시정지: {'예' if bot.paused else '아니오'}\n"
         f"폴링 간격: {bot.current_poll_interval}초\n드랍 채널 ID: {channel_id}\n"
-        f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}",
+        f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}{warning}",
         ephemeral=True,
     )
 
@@ -1332,7 +1564,7 @@ async def resume_drops(interaction: discord.Interaction):
     await interaction.response.send_message("코드 드랍을 재개했습니다.", ephemeral=True)
 
 
-@bot.tree.command(name="테스트", description="코드 패널 미리보기를 현재 채널에 전송합니다.")
+@bot.tree.command(name="테스트", description="코드 패널 미리보기를 나에게만 표시합니다.")
 async def test_drop(interaction: discord.Interaction):
     if not await bot.require_admin(interaction):
         return
@@ -1371,7 +1603,7 @@ async def on_app_command_error(
 
 def main() -> None:
     token = os.getenv("DISCORD_TOKEN", "").strip()
-    if not token or token == "여기에_봇_토큰":
+    if not token or token.startswith("여기에_"):
         raise SystemExit("DISCORD_TOKEN이 설정되지 않았습니다. .env 파일에 봇 토큰을 입력하세요.")
     try:
         bot.run(token, log_handler=None)

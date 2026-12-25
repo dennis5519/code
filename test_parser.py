@@ -1,3 +1,5 @@
+import sqlite3
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -12,18 +14,23 @@ from aiohttp.test_utils import TestServer
 
 from bot import (
     BACKFILL_MAX_PAGES,
+    CodeDMView,
     CodePanelView,
     CodeView,
     Database,
     POLL_INTERVAL_SECONDS,
+    PreferenceModal,
+    RecordPager,
     ShuffleBot,
     bot as discord_bot,
     calculate_backoff_seconds,
     extract_landing_code,
     is_allowed_landing_url,
+    is_quiet_time,
     on_ready as bot_on_ready,
     on_app_command_error,
     parse_posts,
+    post_from_row,
     post_latest_panel,
 )
 
@@ -181,14 +188,20 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
             preference=Mock(
                 side_effect=lambda user_id: (
                     self.assertEqual(interaction.response.defer.await_count, 1),
-                    {"dm_enabled": False, "min_bonus": 0},
+                    {"dm_enabled": False, "min_bonus": 0, "quiet_night": 0},
                 )[1]
             ),
             get_setting=Mock(return_value=None),
         )
         panel_view = CodePanelView(SimpleNamespace(database=database), {"id": 1, "code": "AB12CD34"})
 
-        await panel_view.show_preferences(interaction)
+        # discord.py 2.6에는 라디오 버튼이 없어 버튼 화면으로 대신한다.
+        radio_group = discord.ui.RadioGroup
+        del discord.ui.RadioGroup
+        try:
+            await panel_view.show_preferences(interaction)
+        finally:
+            discord.ui.RadioGroup = radio_group
 
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         interaction.followup.send.assert_awaited_once()
@@ -369,7 +382,7 @@ class FixedPanelTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.object(ShuffleBot, "user", new_callable=PropertyMock, return_value=SimpleNamespace(id=1)):
-            await client.update_panel_message(channel, post, role=None)
+            await client.update_panel_message(channel, post)
 
         channel.fetch_message.assert_awaited_once_with(321)
         message.edit.assert_awaited_once()
@@ -401,7 +414,7 @@ class FixedPanelTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.object(ShuffleBot, "user", new_callable=PropertyMock, return_value=SimpleNamespace(id=1)):
-            await client.update_panel_message(channel, post, role=None)
+            await client.update_panel_message(channel, post)
 
         channel.fetch_message.assert_awaited_once_with(654)
         message.edit.assert_awaited_once()
@@ -566,6 +579,179 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
         await self.client.resolve_links.coro(self.client)
         self.assertEqual(self.client.database.pending_link_count(), 0)
         self.assertEqual(self.hits, [])
+
+
+def walk(components):
+    for component in components:
+        yield component
+        yield from walk(component.get("components", []))
+        if "accessory" in component:
+            yield component["accessory"]
+
+
+def not_found():
+    return discord.NotFound(Mock(status=404, reason="Not Found"), "missing")
+
+
+class NotificationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = ShuffleBot()
+        self.db = self.client.database = Database(Path(":memory:"))
+        self.addCleanup(self.db.close)
+        self.post = {
+            "id": 70, "code": "AB12CD34", "bonus": "1.00", "users": "2,000", "wager": "3,000", "days": "7",
+            "posted_at": datetime.now(timezone.utc), "link": "https://shuffle.com/bonus",
+            "url": "https://t.me/shuffleboost/70",
+        }
+        self.role = SimpleNamespace(id=9, mention="<@&9>")
+        self.old_alert = SimpleNamespace(delete=AsyncMock(), edit=AsyncMock())
+        self.sent = SimpleNamespace(id=501, publish=AsyncMock())
+        self.channel = SimpleNamespace(
+            type=discord.ChannelType.text,
+            send=AsyncMock(return_value=self.sent),
+            get_partial_message=Mock(return_value=self.old_alert),
+        )
+
+    async def test_alert_is_a_new_message_and_replaces_the_previous_one(self):
+        self.db.set_setting("alert_message_id", 400)
+        await self.client.send_drop_alert(self.channel, self.post, self.role)
+        self.assertIn("<@&9>", self.channel.send.await_args.args[0])
+        self.assertEqual(self.channel.send.await_args.kwargs["allowed_mentions"].roles, [self.role])
+        self.channel.get_partial_message.assert_called_once_with(400)
+        self.old_alert.delete.assert_awaited_once()
+        self.sent.publish.assert_not_awaited()
+        self.assertEqual(self.db.get_setting("alert_message_id"), "501")
+
+    async def test_alert_survives_a_deleted_previous_message(self):
+        self.db.set_setting("alert_message_id", 400)
+        self.old_alert.delete.side_effect = not_found()
+        await self.client.send_drop_alert(self.channel, self.post, self.role)
+        self.assertEqual(self.db.get_setting("alert_message_id"), "501")
+
+    async def test_no_alert_without_role_or_for_old_codes(self):
+        await self.client.send_drop_alert(self.channel, self.post, None)
+        self.post["posted_at"] -= timedelta(hours=5)
+        await self.client.send_drop_alert(self.channel, self.post, self.role)
+        self.channel.send.assert_not_awaited()
+
+    async def test_announcement_channel_is_published_and_kept(self):
+        self.channel.type = discord.ChannelType.news
+        self.db.set_setting("alert_message_id", 400)
+        await self.client.send_drop_alert(self.channel, self.post, None)
+        self.sent.publish.assert_awaited_once()
+        self.old_alert.delete.assert_not_awaited()
+
+    async def test_dm_filters_and_silent_flag(self):
+        self.db.save_preference(1, 1, 0, 1)
+        self.db.save_preference(2, 1, 2, 0)
+        self.db.save_preference(3, 0, 0, 0)
+        users = {key: SimpleNamespace(send=AsyncMock()) for key in (1, 2, 3)}
+        self.client.get_user = users.get
+        with patch("bot.is_quiet_time", return_value=True):
+            await self.client.send_dm_notifications(self.post)
+            self.assertTrue(users[1].send.await_args.kwargs["silent"])
+            users[2].send.assert_not_awaited()
+            await self.client.send_dm_notifications(dict(self.post, bonus=None))
+        self.assertFalse(users[2].send.await_args.kwargs["silent"])
+        users[3].send.assert_not_awaited()
+
+    def test_quiet_time_is_kst(self):
+        for utc_hour, quiet in ((13, False), (14, True), (22, True), (23, False)):
+            self.assertEqual(is_quiet_time(datetime(2026, 10, 29, utc_hour, tzinfo=timezone.utc)), quiet)
+
+    async def test_dm_card_buttons_and_turning_off(self):
+        view = CodeDMView(self.client, self.post)
+        buttons = [c for c in walk(view.to_components()) if c["type"] == 2]
+        self.assertEqual([b["label"] for b in buttons], ["코드 복사", "혜택 페이지", "원문 보기", "DM 끄기"])
+        self.db.save_preference(1, 1, 2.5, 1)
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=1), response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await view.turn_off(interaction)
+        self.assertEqual(
+            self.db.preference(1), {"user_id": 1, "dm_enabled": 0, "min_bonus": 2.5, "quiet_night": 1}
+        )
+
+    def test_panel_from_saved_row_keeps_links_and_shows_age(self):
+        self.db.save_post(self.post)
+        fresh = CodePanelView(self.client, post_from_row(self.db.get_code(70))).to_components()
+        urls = [c["url"] for c in walk(fresh) if c.get("url")]
+        self.assertEqual(urls, ["https://shuffle.com/bonus", "https://t.me/shuffleboost/70"])
+        self.assertIn("LIVE CODE", str(fresh))
+        self.post["posted_at"] -= timedelta(hours=5)
+        old = CodePanelView(self.client, self.post).to_components()
+        self.assertIn("지난 코드", str(old))
+        self.assertNotEqual(fresh[0]["accent_color"], old[0]["accent_color"])
+
+    async def test_stale_panel_is_greyed_out_once(self):
+        self.post["posted_at"] -= timedelta(hours=5)
+        self.db.save_post(self.post)
+        for key, value in (("panel_post_id", 70), ("panel_message_id", 400), ("drop_channel_id", 5), ("panel_stale", 0)):
+            self.db.set_setting(key, value)
+        self.client.get_channel = Mock(return_value=self.channel)
+        await self.client.refresh_panel.coro(self.client)
+        await self.client.refresh_panel.coro(self.client)
+        self.old_alert.edit.assert_awaited_once()
+
+    def test_fifty_records_fit_discord_limits(self):
+        for post_id in range(12000, 12050):
+            self.db.save_post(dict(self.post, id=post_id, url=f"https://t.me/shuffleboost/{post_id}"))
+        pager = RecordPager(self.db.latest_codes(50), 50)
+        self.assertGreater(len(pager.pages), 1)
+        self.assertTrue(all(len(page) <= 4096 for page in pager.pages))
+        self.assertEqual(sum(page.count("[원문]") for page in pager.pages), 50)
+        self.assertEqual(len(RecordPager([], 10).pages), 1)
+
+    async def test_preference_modal_opens_and_saves(self):
+        self.db.set_setting("alert_role_id", 9)
+        user = Mock(spec=discord.Member)
+        user.id = 1
+        user.roles = []
+        user.send, user.add_roles, user.remove_roles = AsyncMock(), AsyncMock(), AsyncMock()
+        interaction = SimpleNamespace(
+            user=user, guild=SimpleNamespace(get_role=Mock(return_value=self.role)),
+            response=SimpleNamespace(send_modal=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await CodePanelView(self.client, self.post).show_preferences(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, PreferenceModal)
+        self.assertEqual(len(modal.to_dict()["components"]), 2)
+
+        await modal.apply(interaction, {"role", "dm", "quiet"}, 2.5)
+        user.add_roles.assert_awaited_once()
+        self.assertEqual(
+            self.db.preference(1), {"user_id": 1, "dm_enabled": 1, "min_bonus": 2.5, "quiet_night": 1}
+        )
+
+        self.db.save_preference(1, 0, 0, 0)
+        user.send.side_effect = discord.Forbidden(Mock(status=403, reason="Forbidden"), "blocked")
+        await modal.apply(interaction, {"dm"}, 0)
+        self.assertEqual(self.db.preference(1)["dm_enabled"], 0)
+
+    def test_existing_database_gets_the_new_preference_column(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.sqlite3"
+            old = sqlite3.connect(path)
+            old.execute(
+                "CREATE TABLE user_preferences (user_id INTEGER PRIMARY KEY, "
+                "dm_enabled INTEGER NOT NULL DEFAULT 0, min_bonus REAL NOT NULL DEFAULT 0)"
+            )
+            old.execute("INSERT INTO user_preferences VALUES (1, 1, 2)")
+            old.commit()
+            old.close()
+            for _ in range(2):
+                database = Database(path)
+                self.assertEqual(
+                    database.preference(1), {"user_id": 1, "dm_enabled": 1, "min_bonus": 2.0, "quiet_night": 0}
+                )
+                database.close()
+
+    async def test_poll_survives_unexpected_errors(self):
+        self.db.set_setting("last_post_id", 1)
+        self.client.fetch_page = AsyncMock(side_effect=ValueError("broken"))
+        await self.client.poll.coro(self.client)
+        self.assertEqual(self.client.consecutive_failures, 1)
 
 
 if __name__ == "__main__":
