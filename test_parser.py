@@ -17,6 +17,7 @@ from bot import (
     BACKFILL_MAX_PAGES,
     CodeDMView,
     CodeEntryModal,
+    LandingBlocked,
     CodePanelView,
     CodeView,
     Database,
@@ -504,6 +505,7 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.channel = SimpleNamespace(guild=None)
         self.client.get_channel = Mock(return_value=self.channel)
         self.client.update_panel_message = AsyncMock(return_value=SimpleNamespace(id=900))
+        self.client.fetch_browser_body = AsyncMock(side_effect=LandingBlocked("browser"))
 
     async def asyncTearDown(self):
         await self.client.session.close()
@@ -580,7 +582,7 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.client.update_panel_message.assert_not_awaited()
 
     async def test_link_command_reports_without_sending(self):
-        expected = {"page": "29 October: AB12CD34", "spa": "loading", "blocked": "Cloudflare", "missing": "읽지 못했"}
+        expected = {"page": "29 October: AB12CD34", "spa": "loading", "blocked": "browser", "missing": "읽지 못했"}
         for path, text in expected.items():
             interaction = SimpleNamespace(
                 response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
@@ -589,10 +591,32 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
                 self.subTest(path=path),
                 patch("bot.bot.require_admin", new_callable=AsyncMock, return_value=True),
                 patch("bot.bot.session", self.client.session),
+                patch("bot.bot.fetch_browser_body", self.client.fetch_browser_body),
             ):
                 await link_test_command.callback(interaction, self.root + path)
                 self.assertIn(text, interaction.followup.send.await_args.args[0])
         self.assertEqual(self.client.database.code_count(), 0)
+
+    async def test_browser_is_used_only_when_the_site_refuses(self):
+        await self.resolve("page", 50)
+        self.client.fetch_browser_body.assert_not_awaited()
+        self.client.fetch_browser_body.side_effect = None
+        self.client.fetch_browser_body.return_value = "<h2>29TH OCTOBER: CD34EF56</h2>"
+        await self.resolve("blocked", 51)
+        self.assertEqual(self.client.database.get_code(51)["code"], "CD34EF56")
+        self.assertEqual(self.client.database.get_delivery(51)["state"], "sent")
+
+    async def test_browser_is_not_started_without_enough_memory(self):
+        client = ShuffleBot()
+        client._launch_chromium = AsyncMock()
+        fake = SimpleNamespace(Error=RuntimeError, async_playwright=Mock())
+        with (
+            patch.dict("sys.modules", {"playwright": SimpleNamespace(), "playwright.async_api": fake}),
+            patch("bot.available_memory_mb", return_value=200),
+            self.assertRaisesRegex(LandingBlocked, "메모리 부족"),
+        ):
+            await client.fetch_browser_body("https://shufflecommunity.com/topic/1")
+        client._launch_chromium.assert_not_awaited()
 
     def make_owner(self):
         owner = SimpleNamespace(id=77, send=AsyncMock())

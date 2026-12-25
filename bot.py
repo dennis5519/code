@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -27,6 +28,9 @@ LANDING_CHECK_SECONDS = 10
 LANDING_MAX_RETRY_SECONDS = 300
 LANDING_BLOCKED_RETRY_SECONDS = 6 * 60 * 60
 LANDING_GIVE_UP_AFTER = timedelta(hours=24)
+LINK_BROWSER = os.getenv("LINK_BROWSER", "1").strip() != "0"
+BROWSER_MIN_FREE_MB = 600
+BROWSER_CHALLENGE_WAIT_SECONDS = 20
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "shufflebot.sqlite3"))
 PANEL_IMAGE_URL = os.getenv("PANEL_IMAGE_URL", "").strip()
 STALE_AFTER = timedelta(hours=3)
@@ -186,6 +190,33 @@ def describe_landing_page(body: str) -> str:
         lines = lines or [text[:500] or "(내용 없음)"]
     content = "\n".join(dict.fromkeys(lines))[:1500].replace("`", "'")
     return f"{heading}\n읽은 글자 수: {len(text):,}자\n```\n{content}\n```"
+
+
+def available_memory_mb() -> int | None:
+    """Free memory, honouring container limits. None when it cannot be determined."""
+    def read(path: str) -> str:
+        try:
+            return Path(path).read_text()
+        except OSError:
+            return ""
+
+    free = []
+    meminfo = re.search(r"MemAvailable:\s+(\d+) kB", read("/proc/meminfo"))
+    if meminfo:
+        free.append(int(meminfo.group(1)) * 1024)
+    for limit_path, usage_path, stat_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.stat",
+        ),
+    ):
+        limit, usage = read(limit_path).strip(), read(usage_path).strip()
+        if limit.isdigit() and usage.isdigit():
+            cache = re.search(r"^(?:total_)?inactive_file (\d+)", read(stat_path), re.MULTILINE)
+            free.append(int(limit) - int(usage) + (int(cache.group(1)) if cache else 0))
+    return max(0, min(free)) // 1_048_576 if free else None
 
 
 class LandingBlocked(Exception):
@@ -1013,6 +1044,7 @@ class ShuffleBot(commands.Bot):
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
         self.delivery_lock = asyncio.Lock()
+        self.browser_lock = asyncio.Lock()
         self.last_link_result = "아직 없음"
 
     async def setup_hook(self):
@@ -1108,10 +1140,116 @@ class ShuffleBot(commands.Bot):
                 return body.decode("utf-8", errors="replace")
         return None
 
+    async def read_landing_page(self, url: str) -> str | None:
+        """Read a page with aiohttp, falling back to Chromium only when the site refuses."""
+        try:
+            return await self.fetch_landing_body(url)
+        except LandingBlocked as error:
+            if not LINK_BROWSER:
+                raise
+            log.info("aiohttp 접속이 막혀 Chromium으로 확인합니다: %s", error)
+            return await self.fetch_browser_body(url)
+
+    async def fetch_browser_body(self, url: str) -> str:
+        """Open the page in a plain Chromium that lives only for this call.
+
+        The browser does not disguise itself or solve challenges. If the site still
+        refuses it, LandingBlocked is raised and an admin is asked instead.
+        """
+        try:
+            from playwright.async_api import Error as PlaywrightError
+            from playwright.async_api import async_playwright
+        except ImportError as error:
+            raise LandingBlocked("Cloudflare 차단, playwright 미설치") from error
+        async with self.browser_lock:
+            free = available_memory_mb()
+            if free is not None and free < BROWSER_MIN_FREE_MB:
+                raise LandingBlocked(
+                    f"Cloudflare 차단, Chromium 메모리 부족: 여유 {free}MB / 필요 {BROWSER_MIN_FREE_MB}MB"
+                )
+            try:
+                async with async_playwright() as playwright:
+                    browser = await self._launch_chromium(playwright, PlaywrightError)
+                    try:
+                        return await asyncio.wait_for(self._read_with_browser(browser, url), timeout=75)
+                    finally:
+                        await browser.close()
+            except asyncio.TimeoutError as error:
+                raise LandingBlocked("Chromium 시간 초과") from error
+            except (PlaywrightError, OSError) as error:
+                log.warning("Chromium 확인 실패: %s", error)
+                reason = (str(error).strip().splitlines() or [type(error).__name__])[0]
+                raise LandingBlocked(f"Chromium 실행 실패: {reason[:200]}") from error
+
+    async def _launch_chromium(self, playwright, playwright_error):
+        options = {"headless": True, "args": ["--disable-dev-shm-usage", "--disable-gpu"]}
+        executable = os.getenv("CHROMIUM_PATH", "").strip()
+        if executable:
+            return await playwright.chromium.launch(executable_path=executable, **options)
+        try:
+            return await playwright.chromium.launch(**options)
+        except playwright_error as error:
+            if "Executable doesn't exist" not in str(error):
+                raise
+        log.info("Chromium을 처음 사용하므로 설치합니다.")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "playwright", "install", "chromium", "--only-shell"
+        )
+        try:
+            return_code = await asyncio.wait_for(process.wait(), timeout=300)
+        except BaseException:
+            if process.returncode is None:
+                process.kill()
+            raise
+        if return_code != 0:
+            raise LandingBlocked(f"Chromium 설치 실패 (종료 코드 {return_code})")
+        return await playwright.chromium.launch(**options)
+
+    async def _read_with_browser(self, browser, url: str) -> str:
+        page = await browser.new_page()
+        challenged = False
+        status = None
+
+        async def guard(route):
+            request = route.request
+            leaving = (
+                request.is_navigation_request()
+                and request.frame == page.main_frame
+                and not is_allowed_landing_url(request.url)
+            )
+            if leaving or request.resource_type in {"image", "media", "font"}:
+                await route.abort()
+            else:
+                await route.continue_()
+
+        def on_response(response):
+            nonlocal challenged, status
+            if response.request.is_navigation_request() and response.frame == page.main_frame:
+                challenged = response.headers.get("cf-mitigated") == "challenge"
+                status = response.status
+
+        await page.route("**/*", guard)
+        page.on("response", on_response)
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        for _ in range(BROWSER_CHALLENGE_WAIT_SECONDS):
+            if not challenged:
+                break
+            await asyncio.sleep(1)
+        if challenged:
+            raise LandingBlocked("Chromium도 Cloudflare 보안 확인에 막힘")
+        if status is not None and status >= 400:
+            raise LandingBlocked(f"Chromium 접속 거부, HTTP {status}")
+        # 글이 스크립트로 늦게 그려지는 경우를 위해 잠시 기다린다.
+        await asyncio.sleep(3)
+        body = await page.content()
+        if len(body) > LANDING_MAX_BYTES * 3:
+            raise LandingBlocked("페이지가 너무 큼")
+        return body
+
     async def fetch_landing_code(self, url: str, posted_at: datetime) -> str | None:
         base = url.split("#")[0].split("?")[0].rstrip("/")
         for target in (url, f"{base}.json"):
-            body = await self.fetch_landing_body(target)
+            body = await self.read_landing_page(target)
             code = extract_landing_code(body, posted_at) if body else None
             if code:
                 return code
@@ -1759,12 +1897,12 @@ async def test_link(interaction: discord.Interaction, url: str):
         await interaction.followup.send("`https://shufflecommunity.com/...` 링크만 시험할 수 있습니다.", ephemeral=True)
         return
     try:
-        body = await bot.fetch_landing_body(url)
+        body = await bot.read_landing_page(url)
         result = "✅ 접속 성공. " + describe_landing_page(body) if body else (
             "❌ 페이지를 읽지 못했습니다. (없는 페이지, 다른 사이트로 이동, 또는 1MB 초과)"
         )
     except LandingBlocked as error:
-        result = f"⛔ 사이트가 호스팅의 접속을 막았습니다. ({error})"
+        result = f"⛔ 코드를 읽지 못했습니다. ({error})"
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         status = getattr(error, "status", None)
         result = f"❌ 접속 실패: {type(error).__name__}" + (f" (HTTP {status})" if status else "")
