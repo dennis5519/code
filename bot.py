@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -6,7 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 import discord
@@ -20,6 +21,12 @@ TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
 BACKFILL_MAX_PAGES = max(1, int(os.getenv("BACKFILL_MAX_PAGES", "10")))
 POLL_CATCHUP_MAX_PAGES = max(2, int(os.getenv("POLL_CATCHUP_MAX_PAGES", "20")))
+LANDING_MAX_BYTES = 1_048_576
+LANDING_MAX_REDIRECTS = 3
+LANDING_CHECK_SECONDS = 10
+LANDING_MAX_RETRY_SECONDS = 300
+LANDING_BLOCKED_RETRY_SECONDS = 900
+LANDING_GIVE_UP_AFTER = timedelta(hours=24)
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "shufflebot.sqlite3"))
 STREAM_STATUS_TEXT = os.getenv("STREAM_STATUS_TEXT", "> yubin12 코드로 방송중 <")
 STREAM_STATUS_URL = os.getenv("STREAM_STATUS_URL", "https://www.twitch.tv/yubin12")
@@ -32,6 +39,15 @@ TELEGRAM_URL = f"https://t.me/s/{TG_CHANNEL}"
 KST = timezone(timedelta(hours=9))
 
 CODE_RE = re.compile(r"(?m)^\s*(?=[A-Z0-9]{8}\s*$)(?=.*[A-Z])(?=.*\d)[A-Z0-9]{8}\s*$")
+MONTHS = (
+    "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY",
+    "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+)
+# 예: 29TH OCTOBER: "AB12CD34"
+LANDING_CODE_RE = re.compile(
+    rf"\b(\d{{1,2}})(?i:ST|ND|RD|TH)\s+((?i:{'|'.join(MONTHS)}))\s*:\s*[\"“”']?\s*"
+    r"(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)([A-Z0-9]{8})\b"
+)
 BONUS_RE = re.compile(
     r"\$([\d,]+(?:\.\d{1,2})?)\s+for\s+the\s+first\s+([\d,]+)\s+users?\b.*?"
     r"\$([\d,]+(?:\.\d{1,2})?)\s+wager\s+requirement\s+past\s+([\d,]+)\s+days?",
@@ -102,6 +118,54 @@ def parse_posts(html: str, channel: str = TG_CHANNEL) -> list[dict]:
     return sorted(posts, key=lambda post: post["id"])
 
 
+def is_allowed_landing_url(url: str | None) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and (hostname == "shufflecommunity.com" or hostname.endswith(".shufflecommunity.com"))
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def landing_text(body: str) -> str:
+    """Return the visible text of an HTML page or of every string in a JSON document."""
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list)):
+            for item in value.values() if isinstance(value, dict) else value:
+                yield from strings(item)
+
+    try:
+        body = "\n".join(strings(json.loads(body)))
+    except ValueError:
+        pass
+    soup = BeautifulSoup(body, "html.parser")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    return soup.get_text(" ")
+
+
+def extract_landing_code(body: str, posted_at: datetime) -> str | None:
+    """Return the code listed for the post's date, or None unless exactly one matches."""
+    dates = {posted_at.astimezone(timezone.utc).date(), posted_at.astimezone(KST).date()}
+    allowed = {(date.month, date.day) for date in dates}
+    codes = {
+        code
+        for day, month, code in LANDING_CODE_RE.findall(landing_text(body))
+        if (MONTHS.index(month.upper()) + 1, int(day)) in allowed
+    }
+    return codes.pop() if len(codes) == 1 else None
+
+
+class LandingBlocked(Exception):
+    """The site refused automated access; do not retry aggressively."""
+
+
 class Database:
     def __init__(self, path: Path):
         self.connection = sqlite3.connect(path)
@@ -135,6 +199,13 @@ class Database:
                 state TEXT NOT NULL,
                 discord_message_id INTEGER,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS pending_links (
+                post_id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                next_try_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS user_preferences (
                 user_id INTEGER PRIMARY KEY,
@@ -176,6 +247,38 @@ class Database:
                 ),
             )
         self.connection.commit()
+
+    def add_pending_link(self, post: dict) -> None:
+        if self.get_code(post["id"]):
+            return
+        now = datetime.now(timezone.utc).timestamp()
+        payload = json.dumps(dict(post, posted_at=post["posted_at"].isoformat()))
+        self.connection.execute(
+            """INSERT OR IGNORE INTO pending_links(post_id, payload, created_at, next_try_at)
+               VALUES(?, ?, ?, ?)""",
+            (post["id"], payload, now, now),
+        )
+        self.connection.commit()
+
+    def due_links(self) -> list:
+        return self.connection.execute(
+            "SELECT * FROM pending_links WHERE next_try_at <= ? ORDER BY post_id ASC",
+            (datetime.now(timezone.utc).timestamp(),),
+        ).fetchall()
+
+    def retry_link_later(self, post_id: int, delay_seconds: float) -> None:
+        self.connection.execute(
+            "UPDATE pending_links SET attempts = attempts + 1, next_try_at = ? WHERE post_id = ?",
+            (datetime.now(timezone.utc).timestamp() + delay_seconds, post_id),
+        )
+        self.connection.commit()
+
+    def remove_pending_link(self, post_id: int) -> None:
+        self.connection.execute("DELETE FROM pending_links WHERE post_id = ?", (post_id,))
+        self.connection.commit()
+
+    def pending_link_count(self) -> int:
+        return self.connection.execute("SELECT COUNT(*) FROM pending_links").fetchone()[0]
 
     def get_delivery(self, post_id: int):
         return self.connection.execute(
@@ -605,6 +708,8 @@ class ShuffleBot(commands.Bot):
         self.startup_backfill_task: asyncio.Task | None = None
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
+        self.delivery_lock = asyncio.Lock()
+        self.last_link_result = "아직 없음"
 
     async def setup_hook(self):
         self.database = Database(DATABASE_PATH)
@@ -630,9 +735,11 @@ class ShuffleBot(commands.Bot):
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
         self.poll.start()
+        self.resolve_links.start()
 
     async def close(self):
         self.poll.cancel()
+        self.resolve_links.cancel()
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)
@@ -663,6 +770,94 @@ class ShuffleBot(commands.Bot):
     async def store_posts(self, posts: list[dict]) -> None:
         for post in posts:
             self.database.save_post(post)
+
+    def queue_links(self, posts: list[dict]) -> None:
+        for post in posts:
+            if not post.get("code") and post.get("posted_at") and is_allowed_landing_url(post.get("link")):
+                self.database.add_pending_link(post)
+
+    async def fetch_landing_body(self, url: str) -> str | None:
+        for _ in range(LANDING_MAX_REDIRECTS + 1):
+            if not is_allowed_landing_url(url):
+                log.warning("허용되지 않은 주소라 링크 확인을 중단합니다: %s", url)
+                return None
+            async with self.session.get(url, allow_redirects=False) as response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    url = urljoin(url, response.headers.get("Location", ""))
+                    continue
+                if response.headers.get("cf-mitigated") == "challenge" or response.status in {401, 403, 429}:
+                    raise LandingBlocked(f"HTTP {response.status}")
+                if response.status == 404:
+                    return None
+                response.raise_for_status()
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    body += chunk
+                    if len(body) > LANDING_MAX_BYTES:
+                        log.warning("링크 페이지가 크기 제한을 초과했습니다: %s", url)
+                        return None
+                return body.decode("utf-8", errors="replace")
+        return None
+
+    async def fetch_landing_code(self, url: str, posted_at: datetime) -> str | None:
+        base = url.split("#")[0].split("?")[0].rstrip("/")
+        for target in (url, f"{base}.json"):
+            body = await self.fetch_landing_body(target)
+            code = extract_landing_code(body, posted_at) if body else None
+            if code:
+                return code
+        return None
+
+    @tasks.loop(seconds=LANDING_CHECK_SECONDS)
+    async def resolve_links(self):
+        for row in self.database.due_links():
+            try:
+                await self.resolve_link(row)
+            except Exception:
+                log.exception("링크 코드 처리 실패: post=%s", row["post_id"])
+                self.database.retry_link_later(row["post_id"], LANDING_MAX_RETRY_SECONDS)
+
+    @resolve_links.before_loop
+    async def before_resolve_links(self):
+        await self.wait_until_ready()
+
+    async def resolve_link(self, row) -> None:
+        post_id = row["post_id"]
+        post = json.loads(row["payload"])
+        post["posted_at"] = datetime.fromisoformat(post["posted_at"])
+        delay = min(LANDING_CHECK_SECONDS * 2 ** min(row["attempts"], 5), LANDING_MAX_RETRY_SECONDS)
+        stored = self.database.get_code(post_id)
+        code = stored["code"] if stored else None
+        if code is None:
+            age = datetime.now(timezone.utc).timestamp() - row["created_at"]
+            if age > LANDING_GIVE_UP_AFTER.total_seconds():
+                log.warning("링크에서 코드를 찾지 못해 포기합니다: post=%s", post_id)
+                self.database.remove_pending_link(post_id)
+                return
+            try:
+                code = await self.fetch_landing_code(post["link"], post["posted_at"])
+                result = "코드 발견" if code else "페이지에 날짜가 맞는 코드 없음"
+            except LandingBlocked as error:
+                result = f"사이트가 접속을 막음 ({error})"
+                delay = LANDING_BLOCKED_RETRY_SECONDS
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                result = f"접속 실패 ({type(error).__name__})"
+            self.last_link_result = f"글 #{post_id}: {result}"
+            log.info("링크 확인 결과: %s", self.last_link_result)
+            if code is None:
+                self.database.retry_link_later(post_id, delay)
+                return
+
+        post["code"] = code
+        self.database.save_post(post)
+        if not self.paused:
+            try:
+                await self.send_code(post)
+            except (discord.HTTPException, RuntimeError, aiohttp.ClientError) as error:
+                log.warning("링크 코드 전송 실패, 재시도합니다: post=%s %s", post_id, error)
+                self.database.retry_link_later(post_id, delay)
+                return
+        self.database.remove_pending_link(post_id)
 
     async def fetch_new_posts(
         self,
@@ -799,6 +994,10 @@ class ShuffleBot(commands.Bot):
         return message
 
     async def send_code(self, post: dict) -> None:
+        async with self.delivery_lock:
+            await self._send_code(post)
+
+    async def _send_code(self, post: dict) -> None:
         channel_id = self.database.get_setting("drop_channel_id")
         if not channel_id:
             raise RuntimeError("드랍 채널이 설정되지 않았습니다. 관리자: /채널설정")
@@ -815,10 +1014,15 @@ class ShuffleBot(commands.Bot):
             return
 
         self.database.begin_delivery(post_id, nonce)
-        message = await self.update_panel_message(channel, post, role, nonce)
-        self.database.mark_sent(post_id, message.id)
+        newest = self.database.latest_sent_delivery()
+        if newest and newest["post_id"] > post_id:
+            # 링크 확인이 늦어진 코드가 더 최신 코드의 패널을 덮어쓰지 않게 한다.
+            message_id = newest["discord_message_id"]
+        else:
+            message_id = (await self.update_panel_message(channel, post, role, nonce)).id
+        self.database.mark_sent(post_id, message_id)
         await self.dm_queue.put(dict(post))
-        log.info("고정 패널 갱신 완료: post=%s discord_message=%s", post_id, message.id)
+        log.info("고정 패널 갱신 완료: post=%s discord_message=%s", post_id, message_id)
 
     async def dm_worker(self) -> None:
         while True:
@@ -894,6 +1098,7 @@ class ShuffleBot(commands.Bot):
                 first_page=latest_page,
             )
             await self.store_posts(posts)
+            self.queue_links(posts)
             if target_text is None and observed_latest is not None:
                 target_text = str(observed_latest)
                 self.database.set_setting("catchup_latest_id", observed_latest)
@@ -1100,7 +1305,8 @@ async def show_status(interaction: discord.Interaction):
     await interaction.response.send_message(
         f"마지막 조회: {last_checked}\n마지막 글 번호: {last_post}\n저장된 코드: {bot.database.code_count()}개\n"
         f"연속 실패: {bot.consecutive_failures}회\n일시정지: {'예' if bot.paused else '아니오'}\n"
-        f"폴링 간격: {bot.current_poll_interval}초\n드랍 채널 ID: {channel_id}",
+        f"폴링 간격: {bot.current_poll_interval}초\n드랍 채널 ID: {channel_id}\n"
+        f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}",
         ephemeral=True,
     )
 
