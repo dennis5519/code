@@ -68,4 +68,4 @@ python bot.py
 python -m unittest -v test_parser.py
 ```
 
-로그는 콘솔과 `bot.log`에 기록됩니다. 설정과 코드 기록은 `shufflebot.sqlite3`에 저장됩니다.
+로그는 콘솔과 `bot.log`에 기록됩니다. 설정과 코드 기록은 `shufflebot.sqlite3`에 저장됩니다.
