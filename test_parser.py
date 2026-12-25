@@ -618,6 +618,20 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
             await client.fetch_browser_body("https://shufflecommunity.com/topic/1")
         client._launch_chromium.assert_not_awaited()
 
+    async def test_only_an_explicit_link_test_ignores_the_memory_limit(self):
+        await self.resolve("blocked")
+        self.assertFalse(self.client.fetch_browser_body.await_args.args[1])
+        interaction = SimpleNamespace(
+            response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
+        )
+        with (
+            patch("bot.bot.require_admin", new_callable=AsyncMock, return_value=True),
+            patch("bot.bot.session", self.client.session),
+            patch("bot.bot.fetch_browser_body", self.client.fetch_browser_body),
+        ):
+            await link_test_command.callback(interaction, self.root + "blocked", True)
+        self.assertTrue(self.client.fetch_browser_body.await_args.args[1])
+
     def make_owner(self):
         owner = SimpleNamespace(id=77, send=AsyncMock())
         self.channel.guild = SimpleNamespace(owner_id=77, get_role=Mock(return_value=None))

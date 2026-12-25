@@ -1140,7 +1140,7 @@ class ShuffleBot(commands.Bot):
                 return body.decode("utf-8", errors="replace")
         return None
 
-    async def read_landing_page(self, url: str) -> str | None:
+    async def read_landing_page(self, url: str, ignore_memory: bool = False) -> str | None:
         """Read a page with aiohttp, falling back to Chromium only when the site refuses."""
         try:
             return await self.fetch_landing_body(url)
@@ -1148,9 +1148,9 @@ class ShuffleBot(commands.Bot):
             if not LINK_BROWSER:
                 raise
             log.info("aiohttp 접속이 막혀 Chromium으로 확인합니다: %s", error)
-            return await self.fetch_browser_body(url)
+            return await self.fetch_browser_body(url, ignore_memory)
 
-    async def fetch_browser_body(self, url: str) -> str:
+    async def fetch_browser_body(self, url: str, ignore_memory: bool = False) -> str:
         """Open the page in a plain Chromium that lives only for this call.
 
         The browser does not disguise itself or solve challenges. If the site still
@@ -1163,7 +1163,8 @@ class ShuffleBot(commands.Bot):
             raise LandingBlocked("Cloudflare 차단, playwright 미설치") from error
         async with self.browser_lock:
             free = available_memory_mb()
-            if free is not None and free < BROWSER_MIN_FREE_MB:
+            log.info("Chromium 실행 전 여유 메모리: %sMB (제한 무시: %s)", free, ignore_memory)
+            if not ignore_memory and free is not None and free < BROWSER_MIN_FREE_MB:
                 raise LandingBlocked(
                     f"Cloudflare 차단, Chromium 메모리 부족: 여유 {free}MB / 필요 {BROWSER_MIN_FREE_MB}MB"
                 )
@@ -1887,8 +1888,11 @@ async def enter_code(interaction: discord.Interaction, post: discord.app_command
 
 
 @bot.tree.command(name="링크테스트", description="링크 페이지에서 코드를 읽을 수 있는지 시험합니다.")
-@discord.app_commands.describe(url="shufflecommunity.com 링크")
-async def test_link(interaction: discord.Interaction, url: str):
+@discord.app_commands.describe(
+    url="shufflecommunity.com 링크",
+    ignore_memory="메모리가 부족해도 Chromium을 실행합니다. 봇이 꺼질 수 있습니다.",
+)
+async def test_link(interaction: discord.Interaction, url: str, ignore_memory: bool = False):
     if not await bot.require_admin(interaction):
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1897,7 +1901,7 @@ async def test_link(interaction: discord.Interaction, url: str):
         await interaction.followup.send("`https://shufflecommunity.com/...` 링크만 시험할 수 있습니다.", ephemeral=True)
         return
     try:
-        body = await bot.read_landing_page(url)
+        body = await bot.read_landing_page(url, ignore_memory)
         result = "✅ 접속 성공. " + describe_landing_page(body) if body else (
             "❌ 페이지를 읽지 못했습니다. (없는 페이지, 다른 사이트로 이동, 또는 1MB 초과)"
         )
