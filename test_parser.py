@@ -13,8 +13,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from bot import (
+    AdminLinkView,
     BACKFILL_MAX_PAGES,
     CodeDMView,
+    CodeEntryModal,
     CodePanelView,
     CodeView,
     Database,
@@ -29,6 +31,7 @@ from bot import (
     is_quiet_time,
     on_ready as bot_on_ready,
     on_app_command_error,
+    open_code_entry,
     parse_posts,
     post_from_row,
     post_latest_panel,
@@ -106,6 +109,7 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "기록동기화",
                 "상태",
                 "링크테스트",
+                "코드등록",
                 "일시정지",
                 "재개",
                 "테스트",
@@ -589,6 +593,60 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
                 await link_test_command.callback(interaction, self.root + path)
                 self.assertIn(text, interaction.followup.send.await_args.args[0])
         self.assertEqual(self.client.database.code_count(), 0)
+
+    def make_owner(self):
+        owner = SimpleNamespace(id=77, send=AsyncMock())
+        self.channel.guild = SimpleNamespace(owner_id=77, get_role=Mock(return_value=None))
+        self.client.get_user = Mock(return_value=owner)
+        interaction = SimpleNamespace(
+            user=owner, client=self.client,
+            response=SimpleNamespace(send_modal=AsyncMock(), send_message=AsyncMock()),
+        )
+        return owner, interaction
+
+    async def test_blocked_link_asks_admin_once_and_entered_code_is_delivered(self):
+        owner, interaction = self.make_owner()
+        with patch("bot.ADMIN_IDS", set()):
+            await self.resolve("blocked")
+            self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
+            await self.client.resolve_links.coro(self.client)
+            owner.send.assert_awaited_once()
+            view = owner.send.await_args.kwargs["view"]
+            self.assertIsInstance(view, AdminLinkView)
+            labels = [c["label"] for c in walk(view.to_components()) if c["type"] == 2]
+            self.assertEqual(labels, ["혜택 페이지", "원문 보기", "코드 입력", "코드 없는 글"])
+
+            await open_code_entry(self.client, interaction, 50)
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, CodeEntryModal)
+        self.assertIn("전송했습니다", await self.client.register_code(modal.post, " ab12cd34 ", "$1.50"))
+        self.assertEqual(self.client.database.get_code(50)["bonus"], "1.50")
+        self.assertEqual(self.client.database.get_delivery(50)["state"], "sent")
+        self.assertEqual(self.client.database.pending_link_count(), 0)
+        self.assertEqual(self.client.dm_queue.qsize(), 1)
+        self.assertIn("이미", await self.client.register_code(modal.post, "CD34EF56"))
+
+    async def test_only_admins_can_enter_codes(self):
+        _, interaction = self.make_owner()
+        interaction.user = SimpleNamespace(id=78)
+        with patch("bot.ADMIN_IDS", set()):
+            await open_code_entry(self.client, interaction, 50)
+        interaction.response.send_modal.assert_not_awaited()
+        interaction.response.send_message.assert_awaited_once()
+
+    async def test_invalid_entries_are_rejected(self):
+        for code, bonus in (("SHORT", ""), ("AB12-D34", ""), ("AB12CD34", "one")):
+            await self.client.register_code(self.post("page"), code, bonus)
+        self.assertEqual(self.client.database.code_count(), 0)
+
+    async def test_entered_code_is_resent_after_a_failure_with_its_amount(self):
+        self.client.update_panel_message.side_effect = [RuntimeError("temporary"), SimpleNamespace(id=900)]
+        self.assertIn("재시도", await self.client.register_code(self.post("page"), "AB12CD34", "1.50"))
+        self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
+        await self.client.resolve_links.coro(self.client)
+        self.assertEqual(self.client.database.get_delivery(50)["state"], "sent")
+        self.assertEqual((await self.client.dm_queue.get())["bonus"], "1.50")
+        self.assertEqual(self.hits, [])
 
     async def test_gives_up_after_a_day(self):
         self.client.queue_links([self.post("missing")])

@@ -25,7 +25,7 @@ LANDING_MAX_BYTES = 1_048_576
 LANDING_MAX_REDIRECTS = 3
 LANDING_CHECK_SECONDS = 10
 LANDING_MAX_RETRY_SECONDS = 300
-LANDING_BLOCKED_RETRY_SECONDS = 900
+LANDING_BLOCKED_RETRY_SECONDS = 6 * 60 * 60
 LANDING_GIVE_UP_AFTER = timedelta(hours=24)
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "shufflebot.sqlite3"))
 PANEL_IMAGE_URL = os.getenv("PANEL_IMAGE_URL", "").strip()
@@ -110,6 +110,7 @@ def parse_posts(html: str, channel: str = TG_CHANNEL) -> list[dict]:
         posts.append(
             {
                 "id": post_id,
+                "text": text[:300],
                 "code": code_matches[0] if len(code_matches) == 1 else None,
                 "bonus": bonus_data[0],
                 "users": bonus_data[1],
@@ -290,6 +291,18 @@ class Database:
         )
         self.connection.commit()
 
+    def pending_link_post(self, post_id: int | None = None) -> dict | None:
+        """Return the given pending post, or the newest one."""
+        row = self.connection.execute(
+            "SELECT payload FROM pending_links WHERE ? IS NULL OR post_id = ? ORDER BY post_id DESC LIMIT 1",
+            (post_id, post_id),
+        ).fetchone()
+        if row is None:
+            return None
+        post = json.loads(row["payload"])
+        post["posted_at"] = datetime.fromisoformat(post["posted_at"])
+        return post
+
     def due_links(self) -> list:
         return self.connection.execute(
             "SELECT * FROM pending_links WHERE next_try_at <= ? ORDER BY post_id ASC",
@@ -425,6 +438,7 @@ def post_from_row(row) -> dict:
     """Convert a codes-table row to the post shape used by the panel, alerts and DMs."""
     post = dict(row)
     post.update(id=post["post_id"], link=post.get("benefit_url"), url=post.get("post_url"))
+    post["posted_at"] = post_time(post)
     return post
 
 
@@ -609,6 +623,111 @@ class CodePanelView(discord.ui.LayoutView):
 
     async def show_preferences(self, interaction: discord.Interaction):
         await open_preferences(self.bot, interaction)
+
+
+class EnterCodeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shuffle:v2:enter:(?P<post_id>\d+)"):
+    def __init__(self, post_id: int):
+        self.post_id = post_id
+        super().__init__(
+            discord.ui.Button(
+                label="코드 입력", emoji="⌨️", style=discord.ButtonStyle.success,
+                custom_id=f"shuffle:v2:enter:{post_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["post_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await open_code_entry(interaction.client, interaction, self.post_id)
+
+
+class DismissLinkButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shuffle:v2:dismiss:(?P<post_id>\d+)"):
+    def __init__(self, post_id: int):
+        self.post_id = post_id
+        super().__init__(
+            discord.ui.Button(
+                label="코드 없는 글", style=discord.ButtonStyle.secondary,
+                custom_id=f"shuffle:v2:dismiss:{post_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["post_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await interaction.client.require_admin(interaction):
+            return
+        interaction.client.database.remove_pending_link(self.post_id)
+        await interaction.response.send_message(f"글 #{self.post_id}은 더 확인하지 않습니다.", ephemeral=True)
+
+
+class AdminLinkView(discord.ui.LayoutView):
+    """Asks an admin to read the code from a page the bot could not read."""
+
+    def __init__(self, post: dict, reason: str):
+        super().__init__(timeout=None)
+        preview = discord.utils.escape_markdown((post.get("text") or "").strip())[:500]
+        links = link_buttons(post)
+        self.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay(
+                    f"### 🔗 링크로 올라온 새 글\n{preview}\n-# POST #{post['id']} · {reason}"
+                ),
+                discord.ui.Separator(),
+                discord.ui.TextDisplay("링크를 열어 코드를 확인한 뒤 **코드 입력**을 눌러 주세요."),
+                discord.ui.ActionRow(*links, EnterCodeButton(post["id"]), DismissLinkButton(post["id"])),
+                accent_color=discord.Color.from_rgb(241, 196, 15),
+            )
+        )
+
+
+async def open_code_entry(bot, interaction: discord.Interaction, post_id: int | None) -> None:
+    if not await bot.require_admin(interaction):
+        return
+    post = bot.database.pending_link_post(post_id)
+    if post is None:
+        post_id = post_id or int(bot.database.get_setting("last_post_id") or 0)
+        if not post_id:
+            await interaction.response.send_message("코드를 등록할 Telegram 글이 아직 없습니다.", ephemeral=True)
+            return
+        post = {
+            "id": post_id, "posted_at": datetime.now(timezone.utc),
+            "url": f"https://t.me/{TG_CHANNEL}/{post_id}",
+        }
+    existing = bot.database.get_code(post["id"])
+    if existing:
+        await interaction.response.send_message(
+            f"글 #{post['id']}에는 이미 `{existing['code']}` 코드가 등록되어 있습니다.", ephemeral=True
+        )
+        return
+    await interaction.response.send_modal(CodeEntryModal(bot, post))
+
+
+class CodeEntryModal(discord.ui.Modal):
+    def __init__(self, bot, post: dict):
+        super().__init__(title=f"코드 입력 · 글 #{post['id']}", timeout=600)
+        self.bot = bot
+        self.post = post
+        self.code = discord.ui.TextInput(custom_id="code", placeholder="AB12CD34", min_length=8, max_length=20)
+        self.bonus = discord.ui.TextInput(
+            custom_id="bonus", placeholder="1.00", required=False, max_length=12, default=post.get("bonus")
+        )
+        self.wager = discord.ui.TextInput(
+            custom_id="wager", placeholder="3,000", required=False, max_length=12, default=post.get("wager")
+        )
+        self.add_item(discord.ui.Label(text="보너스 코드 8자리", component=self.code))
+        self.add_item(discord.ui.Label(text="보너스 금액 $ (선택)", component=self.bonus))
+        self.add_item(discord.ui.Label(text="베팅 요건 $ (선택)", component=self.wager))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.bot.register_code(
+            self.post, self.code.value, self.bonus.value, self.wager.value
+        )
+        await interaction.followup.send(result, ephemeral=True)
 
 
 class CodeDMView(discord.ui.LayoutView):
@@ -909,7 +1028,7 @@ class ShuffleBot(commands.Bot):
             for worker_id in range(3)
         ]
         self.add_view(CodeView(self))
-        self.add_dynamic_items(CopyCodeButton)
+        self.add_dynamic_items(CopyCodeButton, EnterCodeButton, DismissLinkButton)
         self.add_view(
             CodePanelView(
                 self,
@@ -1013,11 +1132,14 @@ class ShuffleBot(commands.Bot):
 
     async def resolve_link(self, row) -> None:
         post_id = row["post_id"]
-        post = json.loads(row["payload"])
-        post["posted_at"] = datetime.fromisoformat(post["posted_at"])
         delay = min(LANDING_CHECK_SECONDS * 2 ** min(row["attempts"], 5), LANDING_MAX_RETRY_SECONDS)
         stored = self.database.get_code(post_id)
-        code = stored["code"] if stored else None
+        if stored:
+            post = post_from_row(stored)
+        else:
+            post = json.loads(row["payload"])
+            post["posted_at"] = datetime.fromisoformat(post["posted_at"])
+        code = post["code"]
         if code is None:
             age = datetime.now(timezone.utc).timestamp() - row["created_at"]
             if age > LANDING_GIVE_UP_AFTER.total_seconds():
@@ -1036,6 +1158,8 @@ class ShuffleBot(commands.Bot):
             log.info("링크 확인 결과: %s", self.last_link_result)
             if code is None:
                 self.database.retry_link_later(post_id, delay)
+                if row["attempts"] == 0:
+                    await self.ask_admins_for_code(post, result)
                 return
 
         post["code"] = code
@@ -1048,6 +1172,54 @@ class ShuffleBot(commands.Bot):
                 self.database.retry_link_later(post_id, delay)
                 return
         self.database.remove_pending_link(post_id)
+
+    def drop_guild(self) -> discord.Guild | None:
+        channel_id = self.database.get_setting("drop_channel_id")
+        channel = self.get_channel(int(channel_id)) if channel_id else None
+        return getattr(channel, "guild", None)
+
+    async def ask_admins_for_code(self, post: dict, reason: str) -> None:
+        guild = self.drop_guild()
+        recipients = ADMIN_IDS or ({guild.owner_id} if guild else set())
+        sent = 0
+        for user_id in recipients:
+            try:
+                user = self.get_user(user_id) or await self.fetch_user(user_id)
+                await user.send(
+                    view=AdminLinkView(post, reason), allowed_mentions=discord.AllowedMentions.none()
+                )
+                sent += 1
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as error:
+                log.warning("관리자 코드 입력 요청 DM 실패 user=%s: %s", user_id, error)
+        log.info("관리자 코드 입력 요청: post=%s 수신 %s명", post["id"], sent)
+
+    async def register_code(self, post: dict, code: str, bonus: str = "", wager: str = "") -> str:
+        """Save and deliver a code typed by an admin. Returns the message to show them."""
+        code = code.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{8}", code):
+            return "코드는 영문과 숫자 8자리여야 합니다. 다시 입력해 주세요."
+        amounts = [value.strip().lstrip("$") for value in (bonus, wager)]
+        if any(value and not re.fullmatch(r"\d[\d,]*(?:\.\d{1,2})?", value) for value in amounts):
+            return "금액은 `1.00`이나 `3,000`처럼 숫자로 입력해 주세요."
+        existing = self.database.get_code(post["id"])
+        if existing:
+            return f"이 글에는 이미 `{existing['code']}` 코드가 등록되어 있습니다."
+        post = dict(post, code=code, bonus=amounts[0] or None, wager=amounts[1] or None)
+        # 전송이 실패해도 resolve_links가 이어서 재시도하도록 대기 목록에 먼저 남긴다.
+        self.database.add_pending_link(post)
+        self.database.save_post(post)
+        if self.paused:
+            self.database.remove_pending_link(post["id"])
+            return f"`{code}` 코드를 기록했습니다. 일시정지 중이라 전송하지 않았습니다."
+        try:
+            await self.send_code(post)
+        except (discord.HTTPException, RuntimeError, aiohttp.ClientError) as error:
+            log.warning("입력된 코드 전송 실패, 재시도합니다: post=%s %s", post["id"], error)
+            self.database.retry_link_later(post["id"], LANDING_CHECK_SECONDS)
+            return f"`{code}` 코드를 저장했지만 전송하지 못해 자동으로 재시도합니다.\n원인: {error}"
+        self.database.remove_pending_link(post["id"])
+        note = "\n게시된 지 3시간이 지난 글이라 역할 멘션은 생략했습니다." if is_stale(post) else ""
+        return f"✅ `{code}` 코드를 전송했습니다.{note}"
 
     async def fetch_new_posts(
         self,
@@ -1389,6 +1561,9 @@ class ShuffleBot(commands.Bot):
     async def is_admin(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id in ADMIN_IDS:
             return True
+        guild = self.drop_guild()
+        if guild and guild.owner_id == interaction.user.id:
+            return True  # DM의 버튼에서는 서버 권한을 확인할 수 없다.
         return (
             isinstance(interaction.user, discord.Member)
             and interaction.user.guild_permissions.administrator
@@ -1428,6 +1603,7 @@ async def help_command(interaction: discord.Interaction):
         "`/기록 count:10` 최근 코드 조회 (최대 50개)\n"
         "`/기록동기화 pages:10` Telegram 과거 기록 백필\n"
         "`/상태` 봇 상태 확인\n"
+        "`/코드등록` 링크로 올라온 글의 코드를 직접 입력해 전송\n"
         "`/링크테스트 url:주소` 링크 페이지에서 코드를 읽을 수 있는지 시험 (전송 안 함)\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
@@ -1564,6 +1740,12 @@ async def show_status(interaction: discord.Interaction):
         f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}{warning}",
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="코드등록", description="링크로 올라온 글의 코드를 직접 입력해 전송합니다.")
+@discord.app_commands.describe(post="Telegram 글 번호 (비우면 대기 중인 최신 링크 글)")
+async def enter_code(interaction: discord.Interaction, post: discord.app_commands.Range[int, 1] | None = None):
+    await open_code_entry(bot, interaction, post)
 
 
 @bot.tree.command(name="링크테스트", description="링크 페이지에서 코드를 읽을 수 있는지 시험합니다.")

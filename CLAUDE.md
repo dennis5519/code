@@ -19,7 +19,7 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - UI: `CodePanelView`(현재 패널), `CopyCodeButton`(DynamicItem), `PreferenceView`, `RecordPager`.
   `CodeView`는 예전 메시지의 버튼 호환용. `CodeDMView`는 DM 카드, `PreferenceModal`은 설정 팝업.
 - `ShuffleBot`: 폴링, catch-up, 전송, DM 워커 3개.
-- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 11개(모두 관리자 전용). 패널 버튼은 누구나 사용.
+- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 12개(모두 관리자 전용). 패널 버튼은 누구나 사용.
 
 ## 동작 흐름
 
@@ -29,6 +29,7 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
    -> `deliver_ready_catchup` -> `send_code` -> `update_panel_message` -> `mark_sent` -> `dm_queue`.
 4. 코드 없이 커뮤니티 링크만 있는 새 글은 `pending_links`에 쌓이고, 별도 루프 `resolve_links`가
    aiohttp로 페이지를 읽어 게시 날짜와 맞는 코드가 하나일 때만 `send_code`로 보낸다(24시간 후 포기).
+   첫 시도에서 못 읽으면 관리자에게 `AdminLinkView` DM을 보내고, 입력된 코드는 `register_code`가 전송한다.
 5. 조회 실패 시 지수 백오프(최대 900초, `Retry-After` 반영).
 
 ## 지켜야 할 규칙
@@ -45,5 +46,6 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - 기존 메시지의 버튼이 동작하도록 `custom_id`(`shuffle:*`, `shuffle:v2:*`)를 바꾸지 않는다.
 - 채널/역할 설정은 전역 값이라 사실상 서버 하나용이다.
 - 일시정지 중 올라온 코드는 기록만 되고 재개 후에도 드랍되지 않는다.
+- 2026-12 확인: 호스팅에서 `shufflecommunity.com`은 Cloudflare 보안 확인(403)에 막힌다. 우회하지 않고 관리자 입력을 쓴다.
 - 링크 페이지는 aiohttp로만 읽는다. 브라우저 스크래핑은 호스팅 메모리 문제로 제거됐다.
 - 늦게 확인된 링크 코드는 더 최신 코드의 패널을 덮어쓰지 않고 DM만 보낸다.
