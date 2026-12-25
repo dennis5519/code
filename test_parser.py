@@ -32,6 +32,7 @@ from bot import (
     parse_posts,
     post_from_row,
     post_latest_panel,
+    test_link as link_test_command,
 )
 
 
@@ -104,6 +105,7 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "기록",
                 "기록동기화",
                 "상태",
+                "링크테스트",
                 "일시정지",
                 "재개",
                 "테스트",
@@ -572,6 +574,21 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.client.database.get_code(50))
         self.assertEqual(self.client.database.pending_link_count(), 0)
         self.client.update_panel_message.assert_not_awaited()
+
+    async def test_link_command_reports_without_sending(self):
+        expected = {"page": "29 October: AB12CD34", "spa": "loading", "blocked": "Cloudflare", "missing": "읽지 못했"}
+        for path, text in expected.items():
+            interaction = SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
+            )
+            with (
+                self.subTest(path=path),
+                patch("bot.bot.require_admin", new_callable=AsyncMock, return_value=True),
+                patch("bot.bot.session", self.client.session),
+            ):
+                await link_test_command.callback(interaction, self.root + path)
+                self.assertIn(text, interaction.followup.send.await_args.args[0])
+        self.assertEqual(self.client.database.code_count(), 0)
 
     async def test_gives_up_after_a_day(self):
         self.client.queue_links([self.post("missing")])

@@ -167,6 +167,26 @@ def extract_landing_code(body: str, posted_at: datetime) -> str | None:
     return codes.pop() if len(codes) == 1 else None
 
 
+def describe_landing_page(body: str) -> str:
+    """Summarize what the bot can see on a page, for /링크테스트."""
+    text = " ".join(landing_text(body).split())
+    dated = [f"{day} {month.title()}: {code}" for day, month, code in LANDING_CODE_RE.findall(text)]
+    if dated:
+        heading, lines = "날짜별 코드를 읽었습니다. 글 날짜와 맞으면 자동 전송됩니다.", dated
+    else:
+        lines = [
+            text[max(0, match.start() - 50):match.end() + 30]
+            for match in re.finditer(r"\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8}\b", text)
+        ]
+        heading = (
+            "코드처럼 보이는 글자는 있지만 날짜 형식이 달라 자동 전송되지 않습니다."
+            if lines else "페이지는 열리지만 코드가 보이지 않습니다. 아래는 페이지 앞부분입니다."
+        )
+        lines = lines or [text[:500] or "(내용 없음)"]
+    content = "\n".join(dict.fromkeys(lines))[:1500].replace("`", "'")
+    return f"{heading}\n읽은 글자 수: {len(text):,}자\n```\n{content}\n```"
+
+
 class LandingBlocked(Exception):
     """The site refused automated access; do not retry aggressively."""
 
@@ -953,7 +973,9 @@ class ShuffleBot(commands.Bot):
                 if response.status in {301, 302, 303, 307, 308}:
                     url = urljoin(url, response.headers.get("Location", ""))
                     continue
-                if response.headers.get("cf-mitigated") == "challenge" or response.status in {401, 403, 429}:
+                if response.headers.get("cf-mitigated") == "challenge":
+                    raise LandingBlocked(f"Cloudflare 보안 확인, HTTP {response.status}")
+                if response.status in {401, 403, 429}:
                     raise LandingBlocked(f"HTTP {response.status}")
                 if response.status == 404:
                     return None
@@ -1406,6 +1428,7 @@ async def help_command(interaction: discord.Interaction):
         "`/기록 count:10` 최근 코드 조회 (최대 50개)\n"
         "`/기록동기화 pages:10` Telegram 과거 기록 백필\n"
         "`/상태` 봇 상태 확인\n"
+        "`/링크테스트 url:주소` 링크 페이지에서 코드를 읽을 수 있는지 시험 (전송 안 함)\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,
@@ -1541,6 +1564,29 @@ async def show_status(interaction: discord.Interaction):
         f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}{warning}",
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="링크테스트", description="링크 페이지에서 코드를 읽을 수 있는지 시험합니다.")
+@discord.app_commands.describe(url="shufflecommunity.com 링크")
+async def test_link(interaction: discord.Interaction, url: str):
+    if not await bot.require_admin(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    url = url.strip()
+    if not is_allowed_landing_url(url):
+        await interaction.followup.send("`https://shufflecommunity.com/...` 링크만 시험할 수 있습니다.", ephemeral=True)
+        return
+    try:
+        body = await bot.fetch_landing_body(url)
+        result = "✅ 접속 성공. " + describe_landing_page(body) if body else (
+            "❌ 페이지를 읽지 못했습니다. (없는 페이지, 다른 사이트로 이동, 또는 1MB 초과)"
+        )
+    except LandingBlocked as error:
+        result = f"⛔ 사이트가 호스팅의 접속을 막았습니다. ({error})"
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        status = getattr(error, "status", None)
+        result = f"❌ 접속 실패: {type(error).__name__}" + (f" (HTTP {status})" if status else "")
+    await interaction.followup.send(result, ephemeral=True)
 
 
 @bot.tree.command(name="일시정지", description="코드 드랍을 일시정지합니다. 기록 조회는 계속됩니다.")
