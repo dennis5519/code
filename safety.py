@@ -8,13 +8,15 @@ import logging
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
 import aiohttp
 import discord
+
+from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
 
 log = logging.getLogger("safety")
 
@@ -427,6 +429,48 @@ def missing_fields(form: str) -> list[str]:
         if match and re.sub(r"\[(?:확인 필요|번호)\]|[-\s]", "", match.group(2)) == "":
             missing.append(key)
     return missing
+
+
+OTHER_WORDS_RE = re.compile(r"비계|전동\s*공구|공도구|그라인더|드릴|임팩트")
+TODAY_WORK_RE = re.compile(r"오늘\s*작업\s*[:：]\s*(\S.*)", re.DOTALL)
+FIND_WORDS = ("찾기", "점검", "작성", "부적합 찾기")
+ACTIONS = {
+    "worker": ("해당 작업자에게 지도했음", "해당 작업자", False),
+    "manager": ("업체 관리자에게 지도했음", "관리자", False),
+    "worker_ok": ("작업자에게 지도 + 개선된 것까지 봤음", "해당 작업자", True),
+    "manager_ok": ("관리자에게 지도 + 개선된 것까지 봤음", "관리자", True),
+    "draft": ("아직 조치 전 (초안으로 저장)", "관리자", False),
+}
+
+
+def one_line(text: str, limit: int) -> str:
+    return " ".join((text or "").replace("`", "'").split())[:limit].strip()
+
+
+def write_entry(number: int, day: str, check: Check, location: str, contractor: str, action: str) -> str:
+    """A finding picked with buttons, in the same format the model writes."""
+    _, target, improved = ACTIONS[action]
+    company = contractor or "[확인 필요]"
+    if target == "관리자" and contractor:
+        target = f"{contractor} 관리자"
+    kind = OTHER_KIND if OTHER_WORDS_RE.search(check.violation) else "현장 부적합 사항"
+    risk = "안전사고" if check.hazard == "기타" else check.hazard
+    result = f"{target}에게 {check.violation}에 따른 {risk} 위험성 및 {check.method}에 대해 지도 및 조언"
+    if improved:
+        result = f"{IMPROVED_TEXT} 및 {result}"
+    label = "조치결과(초안)" if action == "draft" else "조치결과"
+    text = (
+        f"■ {number}번 ({kind}) {check.violation[:20]}\n"
+        f"점검내용: {location} {with_particle(check.violation)} 인한 {risk} 위험 확인\n"
+        f"재해유형: {check.hazard}\n협력사명: {company}\n{label}: {result}\n\n"
+        f"```\n[부적합 현황공유] {day[5:7]}{day[8:]}-안전 [번호]\n1. 작성자 : {AUTHOR_PREFIX}\n2. 협력사명 : {company}\n"
+        f"3. 위치 : {location}\n4. 담당자\n- 삼성물산 : [확인 필요]\n- 위반자 : [확인 필요]\n- 확인자 : [확인 필요]\n"
+        f"5. 팀리더 : [확인 필요]\n6. 유형 : {check.hazard}\n7. 기인물 : {check.source}\n"
+        f"8. 현장 불합리사항\n- {check.violation}\n9. 위반항목\n- [확인 필요]\n```"
+    )
+    if action == "draft":
+        text += f"\n\n⚠ 확인사항:\n- {number}번: 조치한 뒤 업무일지에서 조치결과를 고쳐 주세요."
+    return text
 
 
 CONTACT_FIELDS = ("samsung", "checker", "leader")  # 위반자는 건마다 다르므로 기억하지 않는다.
@@ -879,6 +923,35 @@ class SafetyAssistant:
                 self.save_entries(row["user_id"], row["day"], row["content"])
         self.fix_saved_endings()
 
+    def place(self, user_id: int) -> dict:
+        """The location and contractor the user fixed for today, or empty strings."""
+        data = json.loads(self.setting(f"safety_place:{user_id}") or "{}")
+        fresh = data.get("day") == today_kst().strftime("%Y-%m-%d")
+        return {key: data.get(key, "") if fresh else "" for key in ("location", "contractor")}
+
+    def set_place(self, user_id: int, location: str, contractor: str) -> None:
+        data = {"day": today_kst().strftime("%Y-%m-%d"), "location": location, "contractor": contractor}
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (f"safety_place:{user_id}", json.dumps(data, ensure_ascii=False)),
+            )
+
+    async def write_finding(self, user_id: int, check: Check, location: str, contractor: str, action: str) -> list[str]:
+        """Write a finding without the AI. It is checked, stored and laid out like any other answer."""
+        async with self.lock(user_id):
+            now = today_kst()
+            day = now.strftime("%Y-%m-%d")
+            used = [row["number"] for row in self.day_entries(user_id, day)]
+            for turn in self.history(user_id, day):
+                if turn["role"] == "assistant":
+                    used += map(int, re.findall(r"(?m)^■\s*(\d+)번", turn["content"]))
+            answer = review_output(write_entry(max(used, default=0) + 1, day, check, location, contractor, action))
+            answer, notes = self.apply_contacts(user_id, "", answer)
+            self.save_turn(user_id, day, f"(버튼으로 직접 작성) {location} {contractor} {check.violation}", answer)
+            notes = self.finish(user_id, day, "", answer) + notes
+            return self.layout(user_id, answer, self.status_text(user_id, now), notes)
+
     def members(self) -> dict[int, str]:
         """People an admin allowed to use the assistant, with the name for their forms."""
         return {row["user_id"]: row["name"] for row in self.connection.execute(
@@ -908,6 +981,7 @@ class SafetyAssistant:
         def rows(query: str) -> list[dict]:
             return [dict(row) for row in self.connection.execute(query, (user_id,))]
 
+        place = self.place(user_id)
         return {
             "format": BACKUP_FORMAT,
             "entries": rows(
@@ -922,6 +996,7 @@ class SafetyAssistant:
                 "SELECT enabled, last_morning, last_afternoon, last_backup FROM safety_alerts WHERE user_id = ?"
             ),
             "model": self.model_key(),
+            **({"place": {"day": today_kst().strftime("%Y-%m-%d"), **place}} if any(place.values()) else {}),
             **({"members": [[member, name] for member, name in self.members().items()]} if admin else {}),
         }
 
@@ -968,6 +1043,8 @@ class SafetyAssistant:
             if type(member) is not int or not member_name(name):
                 raise ValueError("members")
             members.append((member, member_name(name)))
+        place = data.get("place") or {}
+        location, contractor = one_line(place.get("location", ""), 60), one_line(place.get("contractor", ""), 80)
 
         saved = {row["day"] for row in self.connection.execute(
             "SELECT DISTINCT day FROM safety_entries WHERE user_id = ?", (user_id,)
@@ -988,6 +1065,8 @@ class SafetyAssistant:
                 "INSERT OR IGNORE INTO safety_alerts(user_id, enabled, last_morning, last_afternoon, last_backup) "
                 "VALUES(?, ?, ?, ?, ?)", alerts,
             )
+        if place.get("day") == today and not any(self.place(user_id).values()):
+            self.set_place(user_id, location, contractor)
         if own_file and data.get("model") in AI_MODELS and self.setting("safety_model") is None:
             self.set_model(data["model"])
         self.fix_saved_endings()
@@ -1567,12 +1646,22 @@ class SafetyAssistant:
             if "추천" in text and (used := self.week_hazards(user_id, now)):
                 summary = ", ".join(f"{hazard} {total}건" for hazard, total in used.items())
                 history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
-            if hint := self.contact_hint(user_id, text):
+            place = self.place(user_id)
+            fixed = " · ".join(filter(None, place.values()))
+            if fixed:
+                history[-1]["content"].append({"type": "text", "text": (
+                    f"[참고] 사용자가 오늘 고정한 위치: {place['location'] or '없음'}, 업체: {place['contractor'] or '없음'}. "
+                    "입력에 위치나 업체가 없는 새 건에만 이 값을 쓰고, 입력에 적힌 값이 있으면 그것을 쓴다. "
+                    "이 값으로 채운 것은 확인사항에서 묻지 않는다."
+                )})
+            if hint := self.contact_hint(user_id, f"{text} {place['contractor']}"):
                 history[-1]["content"].append({"type": "text", "text": hint})
             answer = review_output(await self.ask(history, now))
             answer, contact_notes = self.apply_contacts(user_id, text, answer)
             self.save_turn(user_id, day, text, answer)
             notes = self.finish(user_id, day, text, answer) + contact_notes
+            if any(value and value not in text for value in place.values()) and any(parse_entries(answer).values()):
+                notes.append(f"메모에 없는 위치·업체는 고정한 값({fixed})으로 채웁니다. 다른 곳이면 알려 주세요.")
             return self.layout(user_id, answer, self.status_text(user_id, now), notes)
 
     def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
@@ -1709,6 +1798,11 @@ class ConfirmView(discord.ui.View):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.edit_message(content="취소했습니다.", view=None)
         self.stop()
+
+
+async def open_find(bot, interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=interaction.guild_id is not None, thinking=True)
+    await interaction.followup.send(view=FindView(bot, interaction.user.id))
 
 
 async def open_journal(bot, interaction: discord.Interaction) -> None:
@@ -1937,13 +2031,14 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget|members)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget|members|find|today|write|place)"
 ):
     LABELS = {
         "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
         "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"), "model": ("AI 모델·비용", "🤖"),
         "contacts": ("담당자", "👤"), "forget": ("모두 지우기", "🗑️"),
-        "members": ("대원 관리", "👥"),
+        "members": ("대원 관리", "👥"), "find": ("부적합 찾기", "🔍"),
+        "today": ("오늘 작업 넣기", "🗓️"), "write": ("직접 작성", "✍️"), "place": ("위치 고정", "📍"),
     }
 
     def __init__(self, action: str, count: int = 0):
@@ -1959,6 +2054,17 @@ class JournalMenuButton(
 
     async def callback(self, interaction: discord.Interaction):
         bot = interaction.client
+        if self.action in ("find", "today", "write", "place"):
+            if not bot.can_use_safety(interaction.user.id):
+                await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
+            elif self.action == "find":
+                await open_find(bot, interaction)
+            elif self.action == "today":
+                await interaction.response.send_modal(TodayWorkModal(bot))
+            else:
+                modal = PlaceModal if self.action == "place" else FindingModal
+                await interaction.response.send_modal(modal(bot, interaction.user.id))
+            return
         if self.action == "excel":
             await send_workbook(bot, interaction)
             return
@@ -2238,8 +2344,9 @@ class JournalRestoreView(discord.ui.LayoutView):
     def __init__(self, bot):
         super().__init__(timeout=None)
         for select in (JournalDaySelect(bot, []), EntryEditSelect(bot, []), ImproveSelect(bot, []),
-                       ContactSelect(bot, {})):
+                       ContactSelect(bot, {}), WorkSelect(bot)):
             self.add_item(discord.ui.ActionRow(select))
+        self.add_item(discord.ui.ActionRow(CheckSelect(bot, list(WORKS)[:1])))
 
 
 class JournalDaySelect(discord.ui.Select):
@@ -2372,6 +2479,192 @@ class JournalView(discord.ui.LayoutView):
         return f"**{day_label(day)}**　{progress_bar(item['main'], DAILY_GOAL)}　{item['main']}건 · {details}{mark}"
 
 
+async def send_chunks(bot, send, chunks: list[str], **options) -> None:
+    """Send the parts of an answer, each with the buttons that fit it."""
+    for index, chunk in enumerate(chunks, start=1):
+        copy, last = is_copyable(chunk), index == len(chunks)
+        if copy or last:
+            options["view"] = SafetyReplyView(
+                bot, copy=copy, reset=last, alerts=False, journal=last, fill="```" in chunk
+            )
+        else:
+            options.pop("view", None)
+        await send(chunk, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none(), **options)
+
+
+class FindingModal(discord.ui.Modal):
+    """Write one finding: from a check the user picked, or freely when there is none."""
+
+    def __init__(self, bot, user_id: int, check: Check | None = None):
+        super().__init__(title=check.violation[:45] if check else "직접 작성", timeout=1800)
+        self.bot = bot
+        self.check = check
+        place = bot.safety.place(user_id)
+        self.location = discord.ui.TextInput(
+            default=place["location"] or None, placeholder="예: P4L 7F F/56열", max_length=60
+        )
+        self.contractor = discord.ui.TextInput(
+            default=place["contractor"] or None, placeholder="예: CHENC", required=False, max_length=80
+        )
+        self.violation = discord.ui.TextInput(
+            default=check.violation if check else None, placeholder="예: 보관함 스토퍼 4EA 미체결", max_length=100
+        )
+        self.hazard = discord.ui.Select(placeholder="재해유형 고르기", options=[
+            discord.SelectOption(label=hazard, value=hazard) for hazard in HAZARD_TYPES
+        ])
+        self.action = discord.ui.Select(placeholder="실제로 한 조치 고르기", options=[
+            discord.SelectOption(label=label, value=key) for key, (label, _, _) in ACTIONS.items()
+        ])
+        fields = [
+            ("위치", None, self.location),
+            ("협력사명", None, self.contractor),
+            ("위반내용", "수량이 있으면 넣어 주세요. '미체결', '파손'처럼 끝내면 자연스럽습니다.", self.violation),
+            ("조치", "실제로 한 것만 고르세요.", self.action),
+        ]
+        if check is None:
+            fields.insert(3, ("재해유형", None, self.hazard))
+        for label, description, item in fields:
+            self.add_item(discord.ui.Label(text=label, description=description, component=item))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        private = interaction.guild_id is not None
+        await interaction.response.defer(ephemeral=private, thinking=True)
+        location, violation = one_line(self.location.value, 60), one_line(self.violation.value, 100).rstrip(" .,")
+        contractor = one_line(self.contractor.value, 80)
+        banned = [word for word in FORBIDDEN_WORDS if word.lower() in violation.lower()]
+        if banned:
+            await interaction.followup.send(
+                f"⚠️ **일지 작성 불가** · {', '.join(banned)} 내용은 일지에 쓸 수 없습니다.", ephemeral=private
+            )
+            return
+        if not location or not violation:
+            await interaction.followup.send("⚠️ 위치와 위반내용을 적어 주세요.", ephemeral=private)
+            return
+        if self.check:
+            check = replace(self.check, violation=violation)
+        else:
+            check = Check(self.hazard.values[0], "", violation, "개선 방법", "[확인 필요]")
+        chunks = await self.bot.safety.write_finding(
+            interaction.user.id, check, location, contractor, self.action.values[0]
+        )
+        await send_chunks(self.bot, interaction.followup.send, chunks, ephemeral=private)
+
+
+class PlaceModal(discord.ui.Modal):
+    def __init__(self, bot, user_id: int):
+        super().__init__(title="오늘 위치·업체 고정", timeout=900)
+        self.bot = bot
+        place = bot.safety.place(user_id)
+        self.location = discord.ui.TextInput(
+            default=place["location"] or None, placeholder="예: P4L 7F F/56열", required=False, max_length=60
+        )
+        self.contractor = discord.ui.TextInput(
+            default=place["contractor"] or None, placeholder="예: CHENC", required=False, max_length=80
+        )
+        self.add_item(discord.ui.Label(text="위치", description="비우면 고정을 풉니다.", component=self.location))
+        self.add_item(discord.ui.Label(text="협력사명", description="비우면 고정을 풉니다.", component=self.contractor))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        user_id = interaction.user.id
+        self.bot.safety.set_place(user_id, one_line(self.location.value, 60), one_line(self.contractor.value, 80))
+        await interaction.edit_original_response(view=FindView(self.bot, user_id))
+
+
+class TodayWorkModal(discord.ui.Modal):
+    def __init__(self, bot):
+        super().__init__(title="오늘 작업으로 찾기", timeout=900)
+        self.bot = bot
+        self.plan = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, placeholder="예: 덕트 설치, PVC 용접, 자재 반입", max_length=300
+        )
+        self.add_item(discord.ui.Label(text="오늘 작업", description="도는 순서대로 적으면 그 순서로 보여 드립니다.",
+                                       component=self.plan))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await interaction.edit_original_response(view=plan_view(self.bot, interaction.user.id, self.plan.value))
+
+
+class WorkSelect(discord.ui.Select):
+    def __init__(self, bot):
+        super().__init__(custom_id="safety:v1:work", placeholder="🔍 작업을 고르면 볼 것이 나옵니다", options=[
+            discord.SelectOption(label=work.name, value=key, emoji=work.emoji) for key, work in WORKS.items()
+        ])
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await interaction.edit_original_response(view=FindView(self.bot, interaction.user.id, [self.values[0]]))
+
+
+class CheckSelect(discord.ui.Select):
+    def __init__(self, bot, works: list[str]):
+        super().__init__(custom_id="safety:v1:check", placeholder="✍️ 직접 본 부적합 고르기 → 바로 작성", options=[
+            discord.SelectOption(
+                label=check.violation, value=f"{key}:{index}", description=check.hazard, emoji=WORKS[key].emoji
+            )
+            for key in works[:MAX_WORKS] for index, check in enumerate(WORKS[key].checks)
+        ])
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
+        check = get_check(self.values[0])
+        if check is None or not self.bot.can_use_safety(interaction.user.id):
+            await interaction.response.send_message("지금은 쓸 수 없는 항목입니다. `찾기`를 다시 보내 주세요.", ephemeral=True)
+            return
+        await interaction.response.send_modal(FindingModal(self.bot, interaction.user.id, check))
+
+
+class FindView(discord.ui.LayoutView):
+    """Find findings by work and write them with a few taps. Uses no AI."""
+
+    def __init__(self, bot, user_id: int, works: list[str] = (), notice: str = ""):
+        super().__init__(timeout=600)
+        text, row, line = discord.ui.TextDisplay, discord.ui.ActionRow, discord.ui.Separator
+        today = bot.safety.counts(user_id, today_kst())[0]
+        fixed = " · ".join(filter(None, bot.safety.place(user_id).values()))
+        children = [
+            text(
+                f"# 🔍 부적합 찾기 · 작성\n**오늘**　{progress_bar(today, DAILY_GOAL)}　**{today}** / {DAILY_GOAL}건\n"
+                + (f"📍 **{discord.utils.escape_markdown(fixed)}**" if fixed else "-# 📍 고정한 위치 없음")
+            ),
+            row(WorkSelect(bot)),
+        ]
+        if notice:
+            children.append(text(notice))
+        if works:
+            children.append(line())
+            for key in works:
+                lines = [f"{i}. {check.look} **({check.hazard})**" for i, check in enumerate(WORKS[key].checks, 1)]
+                children.append(text(f"### {WORKS[key].emoji} {WORKS[key].name}\n" + "\n".join(lines)))
+            children.append(row(CheckSelect(bot, list(works))))
+        children += [
+            line(),
+            row(JournalMenuButton("today"), JournalMenuButton("write"), JournalMenuButton("place")),
+            text("-# 직접 본 것만 고르세요. AI를 쓰지 않아 바로 나오고 요금이 없습니다."),
+        ]
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+def plan_view(bot, user_id: int, plan: str) -> FindView:
+    works = find_works(plan)
+    notice = "" if works else (
+        "⚠️ 맞는 작업을 찾지 못했습니다. 위 목록에서 고르거나 `추천 + 작업 이름`을 DM으로 보내 AI에게 물어보세요."
+    )
+    return FindView(bot, user_id, works, notice)
+
+
+def requested_find(bot, user_id: int, text: str) -> FindView | None:
+    """The screen for messages such as "찾기" or "오늘 작업: 용접, 덕트"."""
+    text = text.strip()
+    if text in FIND_WORDS:
+        return FindView(bot, user_id)
+    plan = TODAY_WORK_RE.fullmatch(text)
+    return plan_view(bot, user_id, plan.group(1)) if plan else None
+
+
 class JournalDayView(discord.ui.LayoutView):
     """One day's log."""
 
@@ -2454,6 +2747,7 @@ class SafetyReplyView(discord.ui.View):
             self.remove_item(self.toggle_alerts)
         if not journal:
             self.remove_item(self.show_journal)
+            self.remove_item(self.find)
         if not fill:
             self.remove_item(self.fill_blanks)
 
@@ -2471,6 +2765,10 @@ class SafetyReplyView(discord.ui.View):
     async def fill_blanks(self, interaction: discord.Interaction, button: discord.ui.Button):
         # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
         await interaction.response.send_modal(FormFillModal(self.bot, interaction.message.content))
+
+    @discord.ui.button(label="부적합 찾기", emoji="🔍", custom_id="safety:v1:find")
+    async def find(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await open_find(self.bot, interaction)
 
     @discord.ui.button(label="업무일지 보기", emoji="📒", custom_id="safety:v1:journal")
     async def show_journal(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2511,6 +2809,12 @@ class SafetyGuideView(discord.ui.LayoutView):
                 f"**오늘**　{progress_bar(today, DAILY_GOAL)}　**{today}** / {DAILY_GOAL}건\n"
                 f"**이번 주**　{progress_bar(week, WEEKLY_GOAL, 5)}　**{week}** / {WEEKLY_GOAL}건"
             ),
+            line(),
+            text(
+                "### 🔍 버튼으로 찾고 쓰기\n작업을 고르면 **볼 것 5개**가 나오고, 본 것을 고르면 **일지와 카톡 양식**이 됩니다.\n"
+                "`찾기`　이 화면 열기\n`오늘 작업: 덕트, 용접`　오늘 작업에 맞춰 보기"
+            ),
+            discord.ui.ActionRow(JournalMenuButton("find")),
             line(),
             text(
                 "### 📝 메모 보내기\n"

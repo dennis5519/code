@@ -20,7 +20,8 @@ load_dotenv()
 from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     MAX_BACKUP_BYTES,
     JournalButton, JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError,
-    SafetyGuideView, SafetyReplyView, SearchView, is_copyable, open_journal, requested_journal, search_words,
+    SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
+    search_words, send_chunks,
 )
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
@@ -1691,6 +1692,10 @@ class ShuffleBot(commands.Bot):
             view = JournalDayView(self, user_id, day) if day else JournalView(self, user_id)
             await message.channel.send(view=view)
             return
+        find = None if message.attachments else requested_find(self, message.author.id, message.content)
+        if find:
+            await message.channel.send(view=find)
+            return
         words = None if message.attachments else search_words(message.content)
         if words:
             await message.channel.send(view=SearchView(self, message.author.id, words))
@@ -1705,14 +1710,7 @@ class ShuffleBot(commands.Bot):
             log.exception("안전 도우미 처리 실패")
             await message.reply("⚠️ 처리 중 오류가 났습니다. 다시 보내 주세요.", mention_author=False)
             return
-        for index, chunk in enumerate(chunks, start=1):
-            copy, last = is_copyable(chunk), index == len(chunks)
-            view = SafetyReplyView(
-                self, copy=copy, reset=last, alerts=False, journal=last, fill="```" in chunk
-            ) if copy or last else None
-            await message.channel.send(
-                chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
-            )
+        await send_chunks(self, message.channel.send, chunks)
 
     async def is_admin(self, interaction: discord.Interaction) -> bool:
         if self.is_admin_id(interaction.user.id):

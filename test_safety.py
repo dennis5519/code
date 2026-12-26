@@ -998,6 +998,127 @@ class OtherKindTests(ProgressBase):
         self.assertLessEqual(view.total_children_count, 40)
 
 
+class FindTests(ProgressBase):
+    def setUp(self):
+        super().setUp()
+        self.client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: True)
+
+    async def submit(self, modal, **values):
+        interaction = make_interaction(self.assistant)
+        for name, value in values.items():
+            item = getattr(modal, name)
+            if isinstance(item, discord.ui.Select):
+                item._values = [value]
+            else:
+                item._value = value
+        for name in ("location", "contractor", "violation"):
+            item = getattr(modal, name, None)
+            if item is not None and name not in values:
+                item._value = item.default or ""
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch.object(discord.ui.Select, "values", property(lambda item: item._values)):
+            await modal.on_submit(interaction)
+        return interaction, [call.args[0] for call in interaction.followup.send.await_args_list if call.args]
+
+    def test_every_check_makes_a_valid_entry(self):
+        for key, work in safety.WORKS.items():
+            self.assertEqual(len(work.checks), 5)
+            for check in work.checks:
+                with self.subTest(check=check.violation):
+                    self.assertIn(check.hazard, safety.HAZARD_TYPES)
+                    self.assertIsNone(safety.PROTECTIVE_GEAR_RE.search(check.violation))
+                    answer = safety.write_entry(1, "2026-12-21", check, "P4L 7F", "CHENC", "manager")
+                    self.assertEqual(review_output(answer), answer)  # 고칠 것도 경고할 것도 없다.
+                    entry = safety.parse_entries(answer)[1]
+                    self.assertEqual(entry["kind"], "현장 부적합")
+                    self.assertTrue(entry["inspection"].endswith("위험 확인"))
+                    self.assertTrue(entry["action"].endswith("방법에 대해 지도 및 조언"))
+                    self.assertEqual(
+                        set(missing_fields(copy_parts(split_reply(answer)[1])[0])), set(safety.FORM_FIELDS)
+                    )
+            self.assertTrue(safety.FindView(self.client, 1, [key]).to_components())
+        self.assertEqual(safety.with_particle("파손"), "파손으로")
+        self.assertEqual(safety.with_particle("미체결"), "미체결로")
+        self.assertEqual(safety.with_particle("방치"), "방치로")
+
+    async def test_pick_and_write_without_ai(self):
+        self.assistant.ask = AsyncMock(side_effect=AssertionError("AI를 부르면 안 된다"))
+        self.assistant.save_contacts(1, "CHENC", {"samsung": "김하나"})
+        interaction = make_interaction(self.assistant)
+        with patch.object(safety.CheckSelect, "values", ["load:0"]):
+            await safety.CheckSelect(self.client, ["load"]).callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertEqual(len(modal.children), 4)
+        _, sent = await self.submit(
+            modal, location="P4L 7F F/56열", contractor="CHENC", violation="보관함 스토퍼 4EA 미체결", action="manager_ok"
+        )
+        self.assertIn("**점검내용**: P4L 7F F/56열 보관함 스토퍼 4EA 미체결로 인한 전도 위험 확인", sent[0])
+        self.assertIn(
+            "**조치결과**: 개선 상태 확인 및 CHENC 관리자에게 보관함 스토퍼 4EA 미체결에 따른 전도 위험성 및 "
+            "스토퍼 체결 방법에 대해 지도 및 조언", sent[0],
+        )
+        self.assertIn("- 삼성물산 : 김하나", sent[1])
+        self.assertIn("1221-안전", sent[1])
+        self.assertIn("오늘 1/3건", sent[-1])
+        row = self.assistant.day_entries(1, "2026-12-21")[0]
+        self.assertEqual((row["improved"], row["draft"]), (1, 0))
+
+        # 직접 작성, 초안, 번호 이어짐, 기타점검 분류
+        modal = safety.FindingModal(self.client, 1)
+        self.assertEqual(len(modal.children), 5)
+        self.assertTrue(modal.to_dict())
+        _, sent = await self.submit(modal, location="8F", violation="그라인더 덮개 미설치", hazard="베임", action="draft")
+        self.assertTrue(sent[0].startswith("### 2. 그라인더"))
+        self.assertIn("📦 기타점검", sent[0])
+        self.assertIn("조치결과(초안)", sent[0])
+        modal = safety.FindingModal(self.client, 1)
+        _, sent = await self.submit(modal, location="8F", violation="정리정돈 미흡", hazard="전도", action="worker")
+        self.assertIn("일지 작성 불가", sent[0])
+        self.assertEqual(len(self.assistant.day_entries(1, "2026-12-21")), 2)
+
+    async def test_fixed_place_lasts_one_day_and_reaches_the_ai(self):
+        interaction, _ = await self.submit(safety.PlaceModal(self.client, 1), location="P4L 7F F/56열", contractor="CHENC")
+        self.assertIsInstance(interaction.edit_original_response.await_args.kwargs["view"], safety.FindView)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assertEqual(safety.FindingModal(self.client, 1).location.default, "P4L 7F F/56열")
+            data = self.assistant.export_user(1)
+            self.assistant.set_place(1, "", "")
+            self.assistant.import_user(1, data)
+            self.assertEqual(self.assistant.place(1)["contractor"], "CHENC")
+        chunks = await self.send(self.at(21), REPLY, "스토퍼 안 채움")
+        sent = self.assistant.ask.await_args.args[0][-1]["content"]
+        self.assertIn("고정한 위치: P4L 7F F/56열, 업체: CHENC", str(sent))
+        self.assertIn("고정한 값(P4L 7F F/56열 · CHENC)", chunks[-1])
+        chunks = await self.send(self.at(22), REPLY, "스토퍼 안 채움")
+        self.assertNotIn("고정한", str(self.assistant.ask.await_args.args[0][-1]["content"]))
+        self.assertNotIn("고정한 값", chunks[-1])
+
+    async def test_find_words_and_todays_work(self):
+        self.assertEqual(safety.find_works("PVC 용접하고 자재 반입"), ["pipe", "fire", "load"])
+        for text in ("찾기", "오늘 작업: 덕트 설치, 용접", "오늘작업 : 청소"):
+            self.assertIsInstance(safety.requested_find(self.client, 1, text), safety.FindView, text)
+        for text in ("오늘 작업자가 용접 중 소화기 없음", "7F 스토퍼 미체결", "점검 결과 스토퍼 없음"):
+            self.assertIsNone(safety.requested_find(self.client, 1, text), text)
+        view = safety.FindView(self.client, 1, list(safety.WORKS)[:4])
+        texts = [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+        self.assertLess(sum(map(len, texts)), 4000)
+        self.assertTrue(view.to_components())
+        self.assertIsNone(safety.get_check("없음:0"))
+        self.assertIsNone(safety.get_check("load:9"))
+
+        for action, kind in (("today", safety.TodayWorkModal), ("write", safety.FindingModal), ("place", safety.PlaceModal)):
+            interaction = make_interaction(self.assistant)
+            interaction.client = self.client
+            await JournalMenuButton(action).callback(interaction)
+            self.assertIsInstance(interaction.response.send_modal.await_args.args[0], kind)
+        interaction.client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: False)
+        interaction.response.send_modal.reset_mock()
+        await JournalMenuButton("write").callback(interaction)
+        interaction.response.send_modal.assert_not_awaited()
+        custom_ids = {i.custom_id for i in JournalRestoreView(self.client).walk_children() if isinstance(i, discord.ui.Select)}
+        self.assertLessEqual({"safety:v1:work", "safety:v1:check"}, custom_ids)
+
+
 class MemberTests(BackupBase):
     def member_client(self, dm=None):
         client = self.start(dm or FakeDM())
@@ -1178,7 +1299,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         views = [call.kwargs["view"] for call in message.channel.send.await_args_list]
         self.assertEqual([i.label for i in views[0].children], ["복사용으로 받기"])
         self.assertEqual([i.label for i in views[1].children], ["복사용으로 받기", "빈칸 채우기"])
-        self.assertEqual([i.label for i in views[2].children], ["업무일지 보기", "오늘 기록 초기화"])
+        self.assertEqual([i.label for i in views[2].children], ["부적합 찾기", "업무일지 보기", "오늘 기록 초기화"])
 
         for error, text in ((SafetyError("키 없음"), "키 없음"), (ValueError("secret"), "오류가 났습니다")):
             client.safety.answer.side_effect = error
@@ -1230,7 +1351,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         await client.safety_alerts.coro(client)
         self.assertEqual(user.send.await_count, 2)
         self.assertEqual(user.send.await_args.kwargs["files"], ["파일"])
-        self.assertEqual([i.label for i in user.send.await_args_list[0].kwargs["view"].children], ["업무일지 보기", "알림 켜기/끄기"])
+        self.assertEqual([i.label for i in user.send.await_args_list[0].kwargs["view"].children], ["부적합 찾기", "업무일지 보기", "알림 켜기/끄기"])
 
     def test_bot_receives_dms(self):
         client = ShuffleBot()
