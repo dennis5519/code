@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import discord
 
+import bot as bot_module
 from bot import (
     AdminLinkView,
     BACKFILL_MAX_PAGES,
@@ -106,6 +108,7 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "코드등록",
                 "안전일지",
                 "업무일지",
+                "코드알림",
                 "일시정지",
                 "재개",
                 "테스트",
@@ -357,6 +360,86 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         retry_time = datetime.now(timezone.utc) + timedelta(seconds=45)
         retry_after = format_datetime(retry_time, usegmt=True)
         self.assertGreaterEqual(calculate_backoff_seconds(1, retry_after), 44)
+
+
+class CodeFeatureSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "test.sqlite3"
+        self.client = await self.start()
+
+    async def start(self):
+        client = ShuffleBot()
+        for name in (*bot_module.CODE_COMMANDS, "업무일지", "코드알림"):
+            async def callback(interaction: discord.Interaction):
+                pass
+            client.tree.add_command(discord.app_commands.Command(name=name, description="설명", callback=callback))
+        client.tree.sync = AsyncMock(return_value=[])
+        client.change_presence = AsyncMock()
+        client.wait_until_ready = AsyncMock()
+        client.fetch_page = AsyncMock(return_value=[self.post(50)])
+        client.send_code = AsyncMock()
+        with patch("bot.DATABASE_PATH", self.path):
+            await client.setup_hook()
+        self.addAsyncCleanup(client.close)
+        return client
+
+    @staticmethod
+    def post(post_id):
+        return {
+            "id": post_id, "code": f"AB12C{post_id:03}", "bonus": None, "wager": None, "link": None, "url": "https://t.me/x",
+            "posted_at": datetime.now(timezone.utc),
+        }
+
+    def names(self, client):
+        return {command.name for command in client.tree.get_commands()}
+
+    async def test_off_by_default_and_safety_keeps_running(self):
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.client.code_enabled)
+        self.assertEqual(self.names(self.client), {"업무일지", "코드알림"})
+        self.assertFalse(self.client.poll.is_running())
+        self.assertFalse(self.client.resolve_links.is_running())
+        self.assertTrue(self.client.safety_alerts.is_running())
+        self.assertTrue(self.client.refresh_panel.is_running())
+        self.client.fetch_page.assert_not_awaited()
+        self.assertIn("꺼져", await self.client.register_code(self.post(1), "AB12CD34"))
+        self.client.send_code.assert_not_awaited()
+
+        with patch.object(self.client.safety, "purge_old") as purge:
+            await self.client.refresh_panel.coro(self.client)
+        purge.assert_called_once()
+
+    async def test_turning_on_skips_missed_codes_and_survives_restart(self):
+        database = self.client.database
+        database.set_setting("last_post_id", 10)
+        database.set_setting("catchup_ready_until", 40)
+        database.set_setting("drop_channel_id", 7)
+        database.save_post(self.post(30))
+        database.add_pending_link(self.post(31))
+        await self.client.set_code_enabled(True)
+        await asyncio.sleep(0.05)
+
+        self.assertTrue(self.client.poll.is_running())
+        self.assertIn("상태", self.names(self.client))
+        self.assertEqual(database.get_setting("last_post_id"), "50")
+        self.assertIsNone(database.get_setting("catchup_ready_until"))
+        self.assertEqual(database.get_setting("drop_channel_id"), "7")
+        self.assertIsNotNone(database.get_code(30))
+        self.assertEqual(database.due_links(), [])
+        self.client.send_code.assert_not_awaited()
+
+        restarted = await self.start()
+        self.assertTrue(restarted.code_enabled)
+        self.assertTrue(restarted.poll.is_running())
+
+        # 껐다가 바로 켜도 루프가 다시 시작된다.
+        await self.client.set_code_enabled(False)
+        self.assertFalse(self.client.poll.is_running())
+        self.assertNotIn("상태", self.names(self.client))
+        await self.client.set_code_enabled(True)
+        self.assertTrue(self.client.poll.is_running())
 
 
 class FixedPanelTests(unittest.IsolatedAsyncioTestCase):

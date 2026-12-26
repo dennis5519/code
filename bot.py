@@ -202,6 +202,10 @@ class Database:
         )
         self.connection.commit()
 
+    def clear_pending_links(self) -> None:
+        self.connection.execute("DELETE FROM pending_links")
+        self.connection.commit()
+
     def delete_setting(self, key: str) -> None:
         self.connection.execute("DELETE FROM settings WHERE key = ?", (key,))
         self.connection.commit()
@@ -942,6 +946,10 @@ class RecordPager(discord.ui.View):
         await self.change_page(interaction, 1)
 
 
+# 코드 알림을 끄면 목록에서 숨기는 명령어
+CODE_COMMANDS = ("채널설정", "패널", "알림역할", "기록", "기록동기화", "상태", "코드등록", "일시정지", "재개", "테스트")
+
+
 class ShuffleBot(commands.Bot):
     def __init__(self):
         # 서버 정보와 봇에게 온 DM만 받고, 메시지 캐시는 두지 않아 메모리를 아낀다.
@@ -957,6 +965,8 @@ class ShuffleBot(commands.Bot):
         self.current_poll_interval = POLL_INTERVAL_SECONDS
         self.last_checked: datetime | None = None
         self.paused = False
+        self.code_enabled = True  # 실제 값은 setup_hook에서 읽는다. 저장된 값이 없으면 꺼짐이다.
+        self.hidden_commands: list = []
         self.startup_backfill_task: asyncio.Task | None = None
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
@@ -973,6 +983,8 @@ class ShuffleBot(commands.Bot):
         self.safety = SafetyAssistant(self.database.connection, self.session)
         self.safety.purge_old()
         self.paused = self.database.get_setting("paused") == "1"
+        self.code_enabled = self.database.get_setting("code_enabled") == "1"
+        self.show_code_commands(self.code_enabled)
         self.dm_workers = [
             asyncio.create_task(self.dm_worker(), name=f"dm-worker-{worker_id}")
             for worker_id in range(3)
@@ -991,10 +1003,58 @@ class ShuffleBot(commands.Bot):
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
-        self.poll.start()
-        self.resolve_links.start()
+        if self.code_enabled:
+            self.poll.start()
+            self.resolve_links.start()
+        else:
+            log.info("코드 알림 기능이 꺼져 있습니다. /코드알림 으로 켤 수 있습니다.")
         self.refresh_panel.start()
         self.safety_alerts.start()
+
+    def show_code_commands(self, visible: bool) -> None:
+        if visible:
+            for command in self.hidden_commands:
+                self.tree.add_command(command)
+            self.hidden_commands = []
+        else:
+            removed = [self.tree.remove_command(name) for name in CODE_COMMANDS]
+            self.hidden_commands += [command for command in removed if command]
+
+    async def update_presence(self) -> None:
+        if self.code_enabled:
+            activity = discord.Streaming(name=STREAM_STATUS_TEXT, url=STREAM_STATUS_URL)
+        else:
+            activity = discord.CustomActivity(name="업무일지 도우미")
+        await self.change_presence(activity=activity)
+
+    async def set_code_enabled(self, enabled: bool) -> None:
+        """Turn the whole code-alert feature on or off. Nothing stored is deleted."""
+        if enabled == self.code_enabled:
+            return
+        self.code_enabled = enabled
+        self.database.set_setting("code_enabled", int(enabled))
+        self.show_code_commands(enabled)
+        if enabled:
+            # 꺼져 있던 동안의 글은 보내지 않는다. 기준점을 지우면 poll이 최신 글부터 다시 시작한다.
+            for key in ("last_post_id", "catchup_before_id", "catchup_latest_id", "catchup_ready_until"):
+                self.database.delete_setting(key)
+            self.database.clear_pending_links()
+            self.consecutive_failures = 0
+            self.current_poll_interval = POLL_INTERVAL_SECONDS
+            self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
+            self.poll.start()
+            self.resolve_links.start()
+        else:
+            running = [self.poll.get_task(), self.resolve_links.get_task(), self.startup_backfill_task]
+            running = [task for task in running if task and not task.done()]
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+        try:
+            await self.update_presence()
+            await self.tree.sync()
+        except discord.HTTPException as error:
+            log.warning("명령어 목록 갱신 실패, 재시작하면 다시 맞춰집니다: %s", error)
 
     async def close(self):
         self.poll.cancel()
@@ -1101,6 +1161,8 @@ class ShuffleBot(commands.Bot):
 
     async def register_code(self, post: dict, code: str, bonus: str = "", wager: str = "") -> str:
         """Save and deliver a code typed by an admin. Returns the message to show them."""
+        if not self.code_enabled:
+            return "코드 알림 기능이 꺼져 있습니다. `/코드알림`으로 먼저 켜 주세요."
         code = code.strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{8}", code):
             return "코드는 영문과 숫자 8자리여야 합니다. 다시 입력해 주세요."
@@ -1259,6 +1321,8 @@ class ShuffleBot(commands.Bot):
         """Grey out the panel once its code is no longer fresh."""
         if self.safety:
             self.safety.purge_old()
+        if not self.code_enabled:
+            return
         try:
             async with self.delivery_lock:
                 await self._grey_out_stale_panel()
@@ -1554,12 +1618,7 @@ bot = ShuffleBot()
 
 @bot.event
 async def on_ready():
-    await bot.change_presence(
-        activity=discord.Streaming(
-            name=STREAM_STATUS_TEXT,
-            url=STREAM_STATUS_URL,
-        )
-    )
+    await bot.update_presence()
     log.info("Discord 연결 완료: %s (%s)", bot.user, bot.user.id if bot.user else "unknown")
 
 
@@ -1586,9 +1645,38 @@ async def journal_command(interaction: discord.Interaction):
     await open_journal(bot, interaction)
 
 
+@bot.tree.command(name="코드알림", description="셔플 코드 알림 기능 전체를 켜거나 끕니다. 저장된 기록은 유지됩니다.")
+@discord.app_commands.describe(enabled="True는 켜기, False는 끄기")
+@discord.app_commands.rename(enabled="켜기")
+async def toggle_code_alerts(interaction: discord.Interaction, enabled: bool):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    if not await bot.is_admin(interaction):
+        await interaction.followup.send("관리자만 사용할 수 있습니다.", ephemeral=True)
+        return
+    if enabled == bot.code_enabled:
+        await interaction.followup.send(f"코드 알림은 이미 {'켜져' if enabled else '꺼져'} 있습니다.", ephemeral=True)
+        return
+    await bot.set_code_enabled(enabled)
+    await interaction.followup.send(
+        "✅ 코드 알림을 켰습니다. 지금부터 올라오는 새 코드만 보냅니다. 꺼져 있던 동안의 코드는 보내지 않습니다."
+        if enabled else
+        "⏹️ 코드 알림을 껐습니다. 설정과 코드 기록은 그대로 보관합니다. 업무일지 기능은 계속 사용할 수 있습니다.",
+        ephemeral=True,
+    )
+
+
 @bot.tree.command(name="도움말", description="봇 명령어와 사용 방법을 확인합니다.")
 async def help_command(interaction: discord.Interaction):
     if not await bot.require_admin(interaction):
+        return
+    if not bot.code_enabled:
+        await interaction.response.send_message(
+            "**업무일지 도우미 명령어**\n"
+            "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
+            "`/업무일지` 날짜별 업무일지 보기와 복사\n"
+            "`/코드알림` 셔플 코드 알림 켜기 (지금 꺼져 있음)",
+            ephemeral=True,
+        )
         return
     await interaction.response.send_message(
         "**ShuffleBoost 코드 봇 명령어**\n"
@@ -1603,6 +1691,7 @@ async def help_command(interaction: discord.Interaction):
         "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
         "`/업무일지` 날짜별 업무일지 보기와 복사\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
+        "`/코드알림` 코드 알림 기능 전체 켜기/끄기\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,
     )
@@ -1792,8 +1881,11 @@ async def on_app_command_error(
     interaction: discord.Interaction,
     error: discord.app_commands.AppCommandError,
 ):
-    log.error("슬래시 명령어 처리 오류", exc_info=error)
-    message = "명령어 처리 중 오류가 발생했습니다."
+    if isinstance(error, discord.app_commands.CommandNotFound):
+        message = "지금은 꺼져 있는 기능입니다. Discord를 다시 열면 명령어 목록이 갱신됩니다."
+    else:
+        log.error("슬래시 명령어 처리 오류", exc_info=error)
+        message = "명령어 처리 중 오류가 발생했습니다."
     try:
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
