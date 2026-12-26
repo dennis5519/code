@@ -627,6 +627,37 @@ class WorkflowTests(ProgressBase):
         self.assertEqual(self.assistant.due_backups(self.at(25, 18)), [])
 
 
+class PdfTests(ProgressBase):
+    async def test_pdf_files(self):
+        self.assertIsNone(await self.assistant.pdf(1, self.at(25), "week"))
+        await self.send(self.at(14), REPLY)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assertIsNone(await self.assistant.pdf(1, self.at(21), "week"))
+        await self.send(self.at(21), ENTRY.replace("7F", "7F 🦺 " + "가" * 300))
+        files = await self.assistant.backup_files(1, self.at(25))
+        self.assertEqual([f.filename for f in files], ["safety_week_2026-12-21.pdf", "safety_all_2026-12-25.pdf"])
+        self.assertTrue(all(f.fp.read(4) == b"%PDF" for f in files))
+        interaction = make_interaction(self.assistant)
+        await JournalButton("pdf", "2026-12-21").callback(interaction)
+        self.assertEqual(interaction.followup.send.await_args.kwargs["file"].filename, "safety_2026-12-21.pdf")
+
+    async def test_pdf_leaves_out_duplicates_and_orders_days(self):
+        await self.send(self.at(14), REPLY)
+        await self.send(self.at(21), f"{ENTRY}\n\n{ENTRY.replace('1번', '2번')}")
+        data = safety.pdf_data(self.assistant.all_entries(1), "전체", newest_first=True)
+        self.assertEqual([len(day["entries"]) for day in data["days"]], [1, 1])
+        self.assertTrue(data["days"][0]["label"].startswith("2026-12-21"))
+        self.assertEqual(data["summary"], "현장 부적합 2건")
+
+    async def test_pdf_failure_is_readable_and_keeps_content_out_of_logs(self):
+        await self.send(self.at(21), REPLY)
+        interaction = make_interaction(self.assistant)
+        with patch("safety.pdf_data", return_value={"title": "비밀"}), self.assertLogs("safety", "ERROR") as logs:
+            await JournalMenuButton("whole").callback(interaction)
+        self.assertIn("만들지 못했습니다", interaction.followup.send.await_args.args[0])
+        self.assertNotIn("비밀", "".join(logs.output))
+
+
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_allowed_users_dms_are_handled(self):
         with (
@@ -697,13 +728,13 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_alert_loop_sends_only_to_allowed_users(self):
         client = ShuffleBot()
         client.safety = SimpleNamespace(due_alerts=lambda now: [(1, "아침"), (2, "아침")], due_backups=lambda now: [1, 2],
-                                        workbook=lambda user_id, now: "파일")
+                                        backup_files=AsyncMock(return_value=["파일"]))
         user = SimpleNamespace(send=AsyncMock())
         client.get_user = lambda user_id: user
         client.can_use_safety = lambda user_id: user_id == 1
         await client.safety_alerts.coro(client)
         self.assertEqual(user.send.await_count, 2)
-        self.assertEqual(user.send.await_args.kwargs["file"], "파일")
+        self.assertEqual(user.send.await_args.kwargs["files"], ["파일"])
         self.assertEqual([i.label for i in user.send.await_args_list[0].kwargs["view"].children], ["업무일지 보기", "알림 켜기/끄기"])
 
     def test_bot_receives_dms(self):

@@ -2,11 +2,14 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import re
+import sys
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import aiohttp
 import discord
@@ -368,6 +371,56 @@ def entry_warnings(number: int, entry: dict, names: set[str] = frozenset()) -> l
 def entry_block(row) -> str:
     """The entry in the format the model writes, used as context."""
     return f"■ {row['number']}번 ({row['kind']}) {row['title']}\n{entry_text(row)}"
+
+
+def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
+    """What safety_pdf.py needs to draw the log, without duplicates."""
+    days: dict[str, list] = {}
+    for row in rows:
+        if row["duplicate_of"] is None:
+            days.setdefault(row["day"], []).append(row)
+    main = sum(row["kind"] == MAIN_KIND for entries in days.values() for row in entries)
+    other = sum(map(len, days.values())) - main
+    summary = f"현장 부적합 {main}건" + (f" · 기타점검 {other}건" if other else "")
+    result = []
+    for day in sorted(days, reverse=newest_first):
+        entries = []
+        for row in days[day]:
+            tags = [OTHER_KIND] if row["kind"] == OTHER_KIND else []
+            tags += ["개선 확인"] if row["improved"] else []
+            tags += ["조치 초안"] if row["draft"] else []
+            fields = [
+                ("점검내용", row["inspection"] or "(문구를 저장하기 전에 만든 건입니다)"),
+                ("재해유형 · 협력사명", f"{row['hazard']} · {row['contractor'] or '-'}"),
+                ("조치결과", row["action"]),
+            ]
+            entries.append({
+                "number": row["number"], "title": row["title"] or row["hazard"], "tags": tags, "fields": fields,
+            })
+        result.append({"label": f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]})  {len(entries)}건", "entries": entries})
+    return {"title": title, "summary": summary, "days": result}
+
+
+async def render_pdf(data: dict) -> bytes:
+    """Draw in a separate process, so the fonts and the library leave no memory behind."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, str(Path(__file__).with_name("safety_pdf.py")),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, errors = await asyncio.wait_for(process.communicate(json.dumps(data).encode("utf-8")), timeout=60)
+    except asyncio.TimeoutError as error:
+        process.kill()
+        await process.wait()
+        raise SafetyError("PDF를 만드는 데 너무 오래 걸렸습니다. 잠시 뒤에 다시 눌러 주세요.") from error
+    if process.returncode != 0 or not output.startswith(b"%PDF"):
+        # 업무 내용이 섞이지 않도록 마지막 줄의 오류 종류만 남긴다.
+        reason = errors.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+        log.error("PDF 생성 실패: 종료 코드 %s, %s", process.returncode, reason[0].split(":")[0])
+        if "ModuleNotFoundError" in reason[0]:
+            raise SafetyError("`fpdf2` 패키지가 없습니다. 호스팅에서 requirements.txt를 다시 설치해 주세요.")
+        raise SafetyError("PDF를 만들지 못했습니다. 잠시 뒤에 다시 눌러 주세요.")
+    return output
 
 
 def build_workbook(rows: list, now: datetime) -> bytes:
@@ -783,6 +836,26 @@ class SafetyAssistant:
             return None
         return discord.File(io.BytesIO(build_workbook(rows, now)), filename=f"safety_log_{now:%Y%m%d}.xlsx")
 
+    async def pdf(self, user_id: int, now: datetime, scope: str) -> discord.File | None:
+        """The log as a PDF. The scope is "week", "whole" or one day such as "2026-12-22"."""
+        rows = self.all_entries(user_id)
+        if scope == "week":
+            rows = [row for row in rows if row["day"] >= week_start(now)]
+            title, name = "이번 주 업무일지", f"safety_week_{week_start(now)}"
+        elif scope == "whole":
+            title, name = "전체 업무일지", f"safety_all_{now:%Y-%m-%d}"
+        else:
+            rows = [row for row in rows if row["day"] == scope]
+            title, name = f"{day_label(scope)} 업무일지", f"safety_{scope}"
+        if not rows:
+            return None
+        data = await render_pdf(pdf_data(rows, title, newest_first=scope == "whole"))
+        return discord.File(io.BytesIO(data), filename=f"{name}.pdf")
+
+    async def backup_files(self, user_id: int, now: datetime) -> list[discord.File]:
+        files = [await self.pdf(user_id, now, scope) for scope in ("week", "whole")]
+        return [file for file in files if file]
+
     def due_backups(self, now: datetime) -> list[int]:
         """Return who gets the Friday file now, and mark them so it is sent once."""
         if now.weekday() != 4 or now.hour not in (17, 18):
@@ -1138,6 +1211,19 @@ async def send_workbook(bot, interaction: discord.Interaction) -> None:
         await interaction.followup.send("📊 업무일지 엑셀입니다. **이번 주**와 **전체** 시트가 있습니다.", file=file)
 
 
+async def send_pdf(bot, interaction: discord.Interaction, scope: str) -> None:
+    await interaction.response.defer(ephemeral=interaction.guild_id is not None, thinking=True)
+    try:
+        file = await bot.safety.pdf(interaction.user.id, today_kst(), scope)
+    except SafetyError as error:
+        await interaction.followup.send(f"⚠️ {error}")
+        return
+    if file is None:
+        await interaction.followup.send("이 기간에는 저장된 업무일지가 없습니다.")
+    else:
+        await interaction.followup.send("📄 파일을 누르면 바로 볼 수 있습니다.", file=file)
+
+
 class FormFillModal(discord.ui.Modal):
     """Ask for the blanks of a KakaoTalk form. Discord allows five inputs, so a sixth waits for the next press."""
 
@@ -1318,9 +1404,12 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole)"
 ):
-    LABELS = {"home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀로 받기", "📊")}
+    LABELS = {
+        "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
+        "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"),
+    }
 
     def __init__(self, action: str, count: int = 0):
         label, emoji = self.LABELS[action]
@@ -1337,6 +1426,9 @@ class JournalMenuButton(
         bot = interaction.client
         if self.action == "excel":
             await send_workbook(bot, interaction)
+            return
+        if self.action in ("week", "whole"):
+            await send_pdf(bot, interaction, self.action)
             return
         await interaction.response.defer()
         view = JournalView if self.action == "home" else ImproveView
@@ -1376,11 +1468,12 @@ class JournalDaySelect(discord.ui.Select):
 
 class JournalButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"safety:v1:journal:(?P<action>all|each|delete|list):(?P<day>\d{4}-\d{2}-\d{2})",
+    template=r"safety:v1:journal:(?P<action>all|each|pdf|delete|list):(?P<day>\d{4}-\d{2}-\d{2})",
 ):
     LABELS = {
         "all": ("한 번에 복사", "📋", discord.ButtonStyle.primary),
         "each": ("건별로 복사", "📄", discord.ButtonStyle.secondary),
+        "pdf": ("PDF", "📄", discord.ButtonStyle.secondary),
         "list": ("날짜 목록", "📒", discord.ButtonStyle.secondary),
         "delete": ("이 날짜 삭제", "🗑️", discord.ButtonStyle.secondary),
     }
@@ -1408,6 +1501,9 @@ class JournalButton(
                 f"**{day_label(self.day)} 업무일지**를 모두 지울까요? 되돌릴 수 없습니다.",
                 view=ConfirmView(delete), ephemeral=True,
             )
+            return
+        if self.action == "pdf":
+            await send_pdf(bot, interaction, self.day)
             return
         if self.action == "list":
             await interaction.response.defer()
@@ -1456,7 +1552,10 @@ class JournalView(discord.ui.LayoutView):
         if days:
             children.append(discord.ui.ActionRow(JournalDaySelect(bot, days)))
             waiting = len(bot.safety.unimproved(user_id))
-            children.append(discord.ui.ActionRow(JournalMenuButton("improve", waiting), JournalMenuButton("excel")))
+            children.append(discord.ui.ActionRow(
+                JournalMenuButton("week"), JournalMenuButton("whole"),
+                JournalMenuButton("improve", waiting), JournalMenuButton("excel"),
+            ))
         else:
             children.append(text("아직 저장된 업무일지가 없습니다. 메모를 보내면 자동으로 쌓입니다."))
         children.append(text(f"-# 최근 {JOURNAL_DAYS}일 동안 보관합니다. 찾기: DM으로 `검색 스토퍼`"))
@@ -1511,7 +1610,7 @@ class JournalDayView(discord.ui.LayoutView):
         children.append(discord.ui.Separator())
         if footer:
             children.append(text("\n".join(footer)))
-        actions = ("all", "each", "list", "delete") if kept else ("list",)
+        actions = ("all", "each", "pdf", "list", "delete") if kept else ("list",)
         children.append(discord.ui.ActionRow(*(JournalButton(action, day) for action in actions)))
         if rows:
             children.append(discord.ui.ActionRow(EntryEditSelect(bot, rows)))
@@ -1524,7 +1623,7 @@ class JournalDayView(discord.ui.LayoutView):
 async def switch_alerts(bot, interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     if bot.safety.toggle_alerts(interaction.user.id):
-        text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수, 금요일 17시에 엑셀을 DM으로 보냅니다."
+        text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수, 금요일 17시에 PDF를 DM으로 보냅니다."
     else:
         text = "🔕 알림을 껐습니다."
     await interaction.followup.send(text, ephemeral=True)
@@ -1628,7 +1727,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             line(),
             text(
                 "### 📒 업무일지 다시 보기\n만든 일지는 날짜별로 자동 저장되고, 같은 내용은 빠집니다.\n"
-                "`업무일지`　날짜 목록 · 수정 · 개선 확인 · 엑셀\n"
+                "`업무일지`　날짜 목록 · 수정 · 개선 확인 · PDF\n"
                 "`12/22 일지`　그날 일지\n`검색 스토퍼`　지난 일지 찾기\n"
                 "`어제 7F 대차 스토퍼 미체결`　어제 일지에 추가"
             ),
@@ -1637,7 +1736,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             text(
                 f"### 🔔 평일 알림 · {alerts}\n"
                 "**07시**　오늘의 점검 주제\n**15시**　남은 건수 (3건을 채우면 안 옵니다)\n"
-                "**금요일 17시**　업무일지 엑셀 백업\n"
+                "**금요일 17시**　업무일지 PDF 백업\n"
                 "-# 처음 메모를 보내면 자동으로 켜집니다."
             ),
             discord.ui.ActionRow(alert_button, reset_button),

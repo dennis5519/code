@@ -1484,13 +1484,15 @@ class ShuffleBot(commands.Bot):
                     log.warning("안전 도우미 알림 전송 실패: %s", error)
             now = datetime.now(KST)
             for user_id in self.safety.due_backups(now):
-                file = self.safety.workbook(user_id, now) if self.can_use_safety(user_id) else None
-                if file is None:
+                if not self.can_use_safety(user_id):
                     continue
                 try:
+                    files = await self.safety.backup_files(user_id, now)
+                    if not files:
+                        continue
                     user = self.get_user(user_id) or await self.fetch_user(user_id)
-                    await user.send("📊 **이번 주 업무일지 백업**입니다. 파일을 휴대폰이나 PC에 저장해 두세요.", file=file)
-                except discord.HTTPException as error:
+                    await user.send("📄 **이번 주 업무일지 백업**입니다. 휴대폰에 저장해 두세요.", files=files)
+                except (discord.HTTPException, SafetyError) as error:
                     log.warning("업무일지 백업 전송 실패: %s", error)
         except Exception:
             log.exception("안전 도우미 알림 처리 실패")
