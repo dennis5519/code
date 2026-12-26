@@ -1014,6 +1014,7 @@ class ShuffleBot(commands.Bot):
             log.info("코드 알림 기능이 꺼져 있습니다. 관리자가 DM으로 `코드알림 켜기`를 보내면 켜집니다.")
         self.refresh_panel.start()
         self.safety_alerts.start()
+        self.keep_backups.start()
 
     def show_code_commands(self, visible: bool) -> None:
         if visible:
@@ -1065,6 +1066,7 @@ class ShuffleBot(commands.Bot):
         self.resolve_links.cancel()
         self.refresh_panel.cancel()
         self.safety_alerts.cancel()
+        self.keep_backups.cancel()
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)
@@ -1602,13 +1604,28 @@ class ShuffleBot(commands.Bot):
                 text = "⚠️ 파일을 받지 못했습니다. 다시 보내 주세요."
         await message.channel.send(text)
 
+    async def sync_all_backups(self) -> None:
+        await self.restore_members()
+        for user_id in ADMIN_IDS | SAFETY_USER_IDS | self.safety.backup_users():
+            await self.sync_backup(user_id)
+
+    @tasks.loop(seconds=10)
+    async def keep_backups(self):
+        """Save changes made with buttons soon after. Users without changes cost no request."""
+        try:
+            await self.sync_all_backups()
+        except Exception:
+            log.exception("업무일지 자동 보관 실패")
+
+    @keep_backups.before_loop
+    async def before_keep_backups(self):
+        await self.wait_until_ready()
+
     @tasks.loop(minutes=1)
     async def safety_alerts(self):
         """Send the weekday theme, the afternoon reminder and the Friday backup."""
         try:
-            await self.restore_members()
-            for user_id in ADMIN_IDS | SAFETY_USER_IDS | self.safety.backup_users():
-                await self.sync_backup(user_id)
+            await self.sync_all_backups()
             for user_id, text in self.safety.due_alerts(datetime.now(KST)):
                 if not self.can_use_safety(user_id):
                     continue

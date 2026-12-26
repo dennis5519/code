@@ -1032,6 +1032,29 @@ class MemberTests(BackupBase):
         third.safety.import_user(7, data)
         self.assertEqual(third.safety.members(), {})
 
+    async def test_restart_right_after_changes_keeps_everything(self):
+        dms = {1: FakeDM(), 5: FakeDM()}
+
+        def boot():
+            client = self.start(None)
+            client.get_user = lambda user_id: SimpleNamespace(dm_channel=dms[user_id])
+            return client
+
+        with patch("bot.ADMIN_IDS", {1}):
+            first = boot()
+            first.safety.save_member(5, "홍길동")
+            first.safety.save_entries(5, safety.today_kst().strftime("%Y-%m-%d"), ENTRY)
+            await first.keep_backups.coro(first)
+            with patch.object(FakeDM, "get_partial_message", side_effect=AssertionError("바뀐 것이 없다")):
+                await first.keep_backups.coro(first)
+
+            second = boot()
+            await second.keep_backups.coro(second)
+            self.assertEqual(second.safety.members(), {5: "홍길동"})
+            self.assertEqual(len(second.safety.export_user(5)["entries"]), 1)
+            self.assertEqual(second.safety.export_user(1)["entries"], [])
+        self.assertNotIn("홍길동", str(dms[5].backups()[0].attachments[0].read.return_value.decode()))
+
     async def test_guide_shows_admin_buttons_only_to_admins(self):
         client, _ = self.member_client()
         for admin in (True, False):
