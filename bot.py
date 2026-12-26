@@ -1535,8 +1535,19 @@ class ShuffleBot(commands.Bot):
         await self.bootstrap()
 
     def can_use_safety(self, user_id: int) -> bool:
+        return (
+            user_id in SAFETY_USER_IDS or self.is_admin_id(user_id)
+            or bool(self.safety and user_id in self.safety.members())
+        )
+
+    def is_admin_id(self, user_id: int) -> bool:
         guild = self.drop_guild()
-        return user_id in ADMIN_IDS | SAFETY_USER_IDS or bool(guild and guild.owner_id == user_id)
+        return user_id in ADMIN_IDS or bool(guild and guild.owner_id == user_id)
+
+    async def restore_members(self) -> None:
+        """After a wipe the member list is only in the admins' DMs, so read it before turning anyone away."""
+        for user_id in ADMIN_IDS - self.backup_checked:
+            await self.sync_backup(user_id, save=False)
 
     async def sync_backup(self, user_id: int, channel=None, save: bool = True) -> None:
         """Restore a lost journal from the user's DM once, then keep the file there up to date.
@@ -1552,7 +1563,9 @@ class ShuffleBot(commands.Bot):
                     user = self.get_user(user_id) or await self.fetch_user(user_id)
                     channel = user.dm_channel or await user.create_dm()
                 if user_id not in self.backup_checked:
-                    restored = await self.safety.restore_backup(channel, self.user.id, user_id)
+                    restored = await self.safety.restore_backup(
+                        channel, self.user.id, user_id, self.is_admin_id(user_id)
+                    )
                     self.backup_checked.add(user_id)
                     if restored and restored[1]:
                         log.info("업무일지를 보관 파일에서 되살렸습니다: %s일 %s건", *restored)
@@ -1561,7 +1574,7 @@ class ShuffleBot(commands.Bot):
                             silent=True,
                         )
                 if save:
-                    await self.safety.save_backup(channel, user_id)
+                    await self.safety.save_backup(channel, user_id, self.is_admin_id(user_id))
             except (discord.NotFound, discord.Forbidden) as error:
                 self.backup_unreachable.add(user_id)
                 log.warning("업무일지 보관 파일을 보낼 수 없는 사용자입니다: %s", error)
@@ -1576,7 +1589,9 @@ class ShuffleBot(commands.Bot):
         text = "⚠️ 업무일지 보관 파일이 아니거나 파일이 손상되었습니다."
         if attachment.size <= MAX_BACKUP_BYTES:
             try:
-                days, count = self.safety.import_user(message.author.id, json.loads(await attachment.read()))
+                days, count = self.safety.import_user(
+                    message.author.id, json.loads(await attachment.read()), admin=self.is_admin_id(message.author.id)
+                )
                 text = (
                     f"♻️ 업무일지 **{days}일치 {count}건**을 불러왔습니다. `업무일지`를 보내 확인해 주세요." if count
                     else "새로 불러올 일지가 없습니다. 이미 일지가 있는 날짜는 덮어쓰지 않습니다."
@@ -1591,6 +1606,7 @@ class ShuffleBot(commands.Bot):
     async def safety_alerts(self):
         """Send the weekday theme, the afternoon reminder and the Friday backup."""
         try:
+            await self.restore_members()
             for user_id in ADMIN_IDS | SAFETY_USER_IDS | self.safety.backup_users():
                 await self.sync_backup(user_id)
             for user_id, text in self.safety.due_alerts(datetime.now(KST)):
@@ -1646,8 +1662,7 @@ class ShuffleBot(commands.Bot):
         # 꺼져 있을 때는 /코드알림도 숨기므로, 다시 켜는 방법은 이 DM 문구뿐이다.
         switch = re.fullmatch(r"/?코드\s*알[림람]\s*(켜기|끄기)", message.content.strip())
         if switch and not message.attachments:
-            guild = self.drop_guild()
-            if message.author.id in ADMIN_IDS or (guild and guild.owner_id == message.author.id):
+            if self.is_admin_id(message.author.id):
                 text = await self.switch_code_alerts(switch.group(1) == "켜기")
             else:
                 text = "코드 알림은 관리자만 켜고 끌 수 있습니다."
@@ -1683,10 +1698,7 @@ class ShuffleBot(commands.Bot):
             )
 
     async def is_admin(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id in ADMIN_IDS:
-            return True
-        guild = self.drop_guild()
-        if guild and guild.owner_id == interaction.user.id:
+        if self.is_admin_id(interaction.user.id):
             return True  # DM의 버튼에서는 서버 권한을 확인할 수 없다.
         return (
             isinstance(interaction.user, discord.Member)
@@ -1712,7 +1724,11 @@ async def on_ready():
 @bot.event
 async def on_message(message: discord.Message):
     # 권한이 없는 사람의 DM에는 답하지 않는다. AI 사용료가 드는 기능이다.
-    if message.guild is None and not message.author.bot and bot.can_use_safety(message.author.id):
+    if message.guild is not None or message.author.bot:
+        return
+    if not bot.can_use_safety(message.author.id):
+        await bot.restore_members()
+    if bot.can_use_safety(message.author.id):
         await bot.handle_safety_dm(message)
 
 
@@ -1721,7 +1737,8 @@ async def safety_guide(interaction: discord.Interaction):
     if not bot.can_use_safety(interaction.user.id):
         await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
         return
-    await interaction.response.send_message(view=SafetyGuideView(bot, interaction.user.id), ephemeral=True)
+    admin = await bot.is_admin(interaction)
+    await interaction.response.send_message(view=SafetyGuideView(bot, interaction.user.id, admin), ephemeral=True)
 
 
 @bot.tree.command(name="업무일지", description="날짜별로 저장된 안전 업무일지를 봅니다.")

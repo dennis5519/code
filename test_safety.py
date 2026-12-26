@@ -840,7 +840,7 @@ class FakeDM:
         return [m for m in self.messages if m.attachments]
 
 
-class BackupTests(unittest.IsolatedAsyncioTestCase):
+class BackupBase(unittest.IsolatedAsyncioTestCase):
     def start(self, dm, bot_id=99):
         """A bot whose database was just created, as after the host wiped it."""
         client = ShuffleBot()
@@ -858,6 +858,8 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         client.safety.save_contacts(1, "CHENC", {"samsung": "김하나"})
         client.safety.set_model("haiku")
 
+
+class BackupTests(BackupBase):
     async def test_wiped_database_is_restored_and_never_overwrites_the_backup(self):
         for pinnable in (True, False):
             with self.subTest(pinnable=pinnable):
@@ -938,6 +940,107 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         message.channel, dm.typing = dm, typing
         await second.handle_safety_dm(message)
         self.assertEqual(seen, [2])
+
+
+class MemberTests(BackupBase):
+    def member_client(self, dm=None):
+        client = self.start(dm or FakeDM())
+        client.is_admin = AsyncMock(return_value=True)
+        user = SimpleNamespace(bot=False, send=AsyncMock())
+        client.fetch_user = AsyncMock(return_value=user)
+        return client, user
+
+    async def submit(self, client, user_id, name, rename=None):
+        modal = safety.MemberModal(client, rename)
+        modal.id_input._value, modal.name_input._value = user_id, name
+        interaction = make_interaction(client.safety)
+        await modal.on_submit(interaction)
+        return interaction.followup.send.await_args.args[0]
+
+    def test_author_line(self):
+        form = "```\n1. 작성자 : JK \n2. 협력사명 : CHENC\n```"
+        self.assertIn("1. 작성자 : JK 홍길동\n2.", safety.fill_author(form, "홍길동"))
+        self.assertIn("작성자 : JK 홍길동\n", safety.fill_author(form.replace("JK ", "[확인 필요]"), "홍길동"))
+        self.assertEqual(safety.fill_author(form, ""), form)
+        written = form.replace("JK ", "JK 김하나")
+        self.assertEqual(safety.fill_author(written, "홍길동"), written)
+        for value in ("홍길동", " JK 홍길동", "jk홍길동", "홍길동 010-1234-5678"):
+            self.assertEqual(safety.member_name(value), "홍길동")
+
+    async def test_admin_adds_renames_and_removes_a_member(self):
+        client, user = self.member_client()
+        member = 123456789012345678
+        self.assertFalse(client.can_use_safety(member))
+        for bad in ("홍길동", "123", ""):
+            self.assertIn("숫자", await self.submit(client, bad, "홍길동"))
+        self.assertIn("본명", await self.submit(client, str(member), " JK "))
+        self.assertEqual(client.safety.members(), {})
+
+        self.assertIn("추가", await self.submit(client, f"<@{member}>", "JK 홍길동"))
+        user.send.assert_awaited_once()
+        self.assertTrue(client.can_use_safety(member))
+        self.assertFalse(client.is_admin_id(member))
+        self.assertIn("이름만", await self.submit(client, str(member), "홍길순"))
+        user.send.assert_awaited_once()
+        await self.submit(client, "", "홍길동", rename=member)
+        self.assertEqual(client.safety.members(), {member: "홍길동"})
+
+        view = safety.MembersView(client, member)
+        self.assertTrue(view.to_components())
+        interaction = make_interaction(client.safety)
+        await view.remove(interaction)
+        self.assertTrue(client.can_use_safety(member))
+        await interaction.response.send_message.await_args.kwargs["view"].confirm.callback(interaction)
+        self.assertFalse(client.can_use_safety(member))
+        self.assertTrue(safety.MembersView(client).to_components())
+
+        response = SimpleNamespace(status=403, reason="")
+        user.send.side_effect = discord.Forbidden(response, "no")
+        self.assertIn("DM을 보낼 수 없습니다", await self.submit(client, str(member), "홍길동"))
+        client.fetch_user.side_effect = discord.NotFound(response, "no")
+        self.assertIn("없습니다", await self.submit(client, "999999999999999999", "김하나"))
+        client.is_admin.return_value = False
+        self.assertFalse(await view.interaction_check(interaction))
+
+    async def test_name_reaches_the_form_but_not_the_ai(self):
+        client, _ = self.member_client()
+        client.safety.save_member(1, "홍길동")
+        client.safety.ask = AsyncMock(return_value=REPLY)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}):
+            for user_id in (1, 2):
+                chunks = await client.safety.answer(make_message("메모", user_id=user_id))
+                self.assertEqual("작성자 : JK 홍길동" in "\n".join(chunks), user_id == 1)
+            await client.safety.answer(make_message("다음 메모"))
+        self.assertNotIn("홍길동", str(client.safety.ask.await_args_list))
+
+    async def test_members_return_after_a_wipe_only_from_admins(self):
+        dm = FakeDM()
+        with patch("bot.ADMIN_IDS", {1}):
+            first, _ = self.member_client(dm)
+            first.safety.save_member(5, "홍길동")
+            await first.sync_backup(1)
+            self.assertEqual(len(dm.backups()), 1)
+
+            second = self.start(dm)
+            self.assertFalse(second.can_use_safety(5))
+            await second.restore_members()
+            self.assertTrue(second.can_use_safety(5))
+
+        data = first.safety.export_user(1, admin=True)
+        self.assertNotIn("members", first.safety.export_user(1))
+        third = self.start(FakeDM())
+        third.safety.import_user(7, data)
+        self.assertEqual(third.safety.members(), {})
+
+    async def test_guide_shows_admin_buttons_only_to_admins(self):
+        client, _ = self.member_client()
+        for admin in (True, False):
+            view = SafetyGuideView(client, 1, admin)
+            self.assertTrue(view.to_components())
+            actions = {item.action for item in view.walk_children() if isinstance(item, JournalMenuButton)}
+            self.assertEqual({"members", "model"} <= actions, admin)
+            total = sum(len(i.content) for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay))
+            self.assertLess(total, 4000)
 
 
 class PdfTests(ProgressBase):

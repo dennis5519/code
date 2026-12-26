@@ -477,6 +477,24 @@ def fill_form(form: str, values: dict[str, str]) -> str:
     return form
 
 
+AUTHOR_PREFIX = "JK"
+
+
+def member_name(value: str) -> str:
+    """A person's name without the company prefix, which fill_author adds."""
+    return re.sub(rf"^{AUTHOR_PREFIX}(?![A-Za-z])\s*", "", clean_value(value), flags=re.IGNORECASE)[:20].strip()
+
+
+def fill_author(text: str, name: str) -> str:
+    """Put the user's name in the author line of each form. An author written by the user is kept."""
+    if not name:
+        return text
+    return re.sub(
+        rf"(?m)^(1\. 작성자[ \t]*:)[ \t]*(?:{AUTHOR_PREFIX})?[ \t]*(?:\[[^\]\n]*\])?[ \t]*$",
+        lambda match: f"{match.group(1)} {AUTHOR_PREFIX} {name}", text,
+    )
+
+
 def names_in(text: str) -> set[str]:
     """People named in the contact lines of a KakaoTalk form."""
     names = set()
@@ -796,6 +814,10 @@ class SafetyAssistant:
                 last_used TEXT NOT NULL,
                 PRIMARY KEY (user_id, contractor_key, field)
             );
+            CREATE TABLE IF NOT EXISTS safety_members (
+                user_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS safety_cost (
                 month TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -843,8 +865,32 @@ class SafetyAssistant:
                 self.save_entries(row["user_id"], row["day"], row["content"])
         self.fix_saved_endings()
 
-    def export_user(self, user_id: int) -> dict:
-        """Everything needed to bring this user's journal back after the host loses the database."""
+    def members(self) -> dict[int, str]:
+        """People an admin allowed to use the assistant, with the name for their forms."""
+        return {row["user_id"]: row["name"] for row in self.connection.execute(
+            "SELECT user_id, name FROM safety_members ORDER BY name, user_id"
+        )}
+
+    def save_member(self, user_id: int, name: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO safety_members(user_id, name) VALUES(?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET name = excluded.name", (user_id, name),
+            )
+
+    def remove_member(self, user_id: int) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM safety_members WHERE user_id = ?", (user_id,))
+
+    def layout(self, user_id: int, answer: str, status: str, notes: list[str]) -> list[str]:
+        """The messages to send. The name is added last, so it is neither stored nor sent to the AI."""
+        return split_reply(fill_author(replace_count(answer, status, notes), self.members().get(user_id, "")))
+
+    def export_user(self, user_id: int, admin: bool = False) -> dict:
+        """Everything needed to bring this user's journal back after the host loses the database.
+
+        An admin's file also carries the member list.
+        """
         def rows(query: str) -> list[dict]:
             return [dict(row) for row in self.connection.execute(query, (user_id,))]
 
@@ -862,13 +908,14 @@ class SafetyAssistant:
                 "SELECT enabled, last_morning, last_afternoon, last_backup FROM safety_alerts WHERE user_id = ?"
             ),
             "model": self.model_key(),
+            **({"members": [[member, name] for member, name in self.members().items()]} if admin else {}),
         }
 
-    def import_user(self, user_id: int, data, own_file: bool = False) -> tuple[int, int]:
+    def import_user(self, user_id: int, data, own_file: bool = False, admin: bool = False) -> tuple[int, int]:
         """Merge a backup without touching days that already have entries. Return the restored days and entries.
 
         The file may have been uploaded by a person, so every value is checked. Only a file that the bot
-        itself wrote may set the shared AI model.
+        itself wrote may set the shared AI model, and only an admin's file may add members.
         """
         if not isinstance(data, dict) or data.get("format") != BACKUP_FORMAT:
             raise ValueError("not a journal backup")
@@ -902,6 +949,11 @@ class SafetyAssistant:
             (user_id, int(bool(item["enabled"])), item["last_morning"], item["last_afternoon"], item["last_backup"])
             for item in data["alerts"][:1]
         ]
+        members = []
+        for member, name in data.get("members", []) if admin else []:
+            if type(member) is not int or not member_name(name):
+                raise ValueError("members")
+            members.append((member, member_name(name)))
 
         saved = {row["day"] for row in self.connection.execute(
             "SELECT DISTINCT day FROM safety_entries WHERE user_id = ?", (user_id,)
@@ -913,6 +965,7 @@ class SafetyAssistant:
                 f"INSERT OR IGNORE INTO safety_entries({', '.join(names)}) VALUES(:{', :'.join(names)})", entries
             )
             self.connection.executemany("INSERT OR IGNORE INTO safety_contacts VALUES(?, ?, ?, ?, ?, ?)", contacts)
+            self.connection.executemany("INSERT OR IGNORE INTO safety_members(user_id, name) VALUES(?, ?)", members)
             if not self.history(user_id, today):
                 self.connection.executemany(
                     "INSERT INTO safety_messages(user_id, day, role, content) VALUES(?, ?, ?, ?)", messages
@@ -934,10 +987,10 @@ class SafetyAssistant:
     def backup_users(self) -> set[int]:
         return {row["user_id"] for row in self.connection.execute(
             "SELECT user_id FROM safety_alerts UNION SELECT user_id FROM safety_entries "
-            "UNION SELECT user_id FROM safety_contacts"
+            "UNION SELECT user_id FROM safety_contacts UNION SELECT user_id FROM safety_members"
         )}
 
-    async def restore_backup(self, channel, bot_id: int, user_id: int) -> tuple[int, int] | None:
+    async def restore_backup(self, channel, bot_id: int, user_id: int, admin: bool = False) -> tuple[int, int] | None:
         """Bring the journal back from the file in this DM if the local database was lost."""
         key = f"safety_backup:{user_id}"
         if self.setting(key) is not None:
@@ -958,7 +1011,7 @@ class SafetyAssistant:
         attachment = next(item for item in found.attachments if item.filename == BACKUP_FILENAME)
         raw = await attachment.read()
         try:
-            restored = self.import_user(user_id, json.loads(raw), own_file=True)
+            restored = self.import_user(user_id, json.loads(raw), own_file=True, admin=admin)
         except (ValueError, KeyError, TypeError, AttributeError):
             log.error("보관 파일을 읽을 수 없어 새로 만듭니다.")
             return None
@@ -972,14 +1025,16 @@ class SafetyAssistant:
                 (key, f"{message_id}:{digest}"),
             )
 
-    async def save_backup(self, channel, user_id: int) -> None:
+    async def save_backup(self, channel, user_id: int, admin: bool = False) -> None:
         """Keep one file in the DM up to date. Editing it sends no notification."""
         key = f"safety_backup:{user_id}"
-        data = self.export_user(user_id)
+        data = self.export_user(user_id, admin)
         raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()[:16]
         message_id, _, saved = (self.setting(key) or "").partition(":")
-        if saved == digest or not (message_id or data["entries"] or data["contacts"] or data["messages"]):
+        if saved == digest or not (message_id or any(
+            data.get(part) for part in ("entries", "contacts", "messages", "members")
+        )):
             return
 
         def file() -> discord.File:
@@ -1504,7 +1559,7 @@ class SafetyAssistant:
             answer, contact_notes = self.apply_contacts(user_id, text, answer)
             self.save_turn(user_id, day, text, answer)
             notes = self.finish(user_id, day, text, answer) + contact_notes
-            return split_reply(replace_count(answer, self.status_text(user_id, now), notes))
+            return self.layout(user_id, answer, self.status_text(user_id, now), notes)
 
     def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
         """Save the entries of an answer and return everything the code noticed about them."""
@@ -1536,7 +1591,7 @@ class SafetyAssistant:
         notes = self.finish(user_id, day, text, answer) + contact_notes
         if any(parse_entries(answer).values()):
             notes.insert(0, f"{day_label(day)} 업무일지에 저장했습니다.")
-        return split_reply(replace_count(answer, self.status_text(user_id, when), notes))
+        return self.layout(user_id, answer, self.status_text(user_id, when), notes)
 
     async def ask(self, messages: list[dict], now: datetime) -> str:
         try:
@@ -1861,12 +1916,13 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget|members)"
 ):
     LABELS = {
         "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
         "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"), "model": ("AI 모델·비용", "🤖"),
         "contacts": ("담당자", "👤"), "forget": ("모두 지우기", "🗑️"),
+        "members": ("대원 관리", "👥"),
     }
 
     def __init__(self, action: str, count: int = 0):
@@ -1898,12 +1954,15 @@ class JournalMenuButton(
                 "저장된 담당자를 **모두** 지울까요? 되돌릴 수 없습니다.", view=ConfirmView(forget), ephemeral=True
             )
             return
-        if self.action == "model":
+        if self.action in ("model", "members"):
             await interaction.response.defer(ephemeral=True, thinking=True)
             if await bot.is_admin(interaction):
-                await interaction.followup.send(view=AiModelView(bot), ephemeral=True)
+                view = AiModelView(bot) if self.action == "model" else MembersView(bot)
+                await interaction.followup.send(
+                    view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+                )
             else:
-                await interaction.followup.send("AI 모델은 관리자만 바꿀 수 있습니다.", ephemeral=True)
+                await interaction.followup.send("관리자만 사용할 수 있습니다.", ephemeral=True)
             return
         if self.action in ("week", "whole"):
             await send_pdf(bot, interaction, self.action)
@@ -1977,6 +2036,136 @@ class ContactsView(discord.ui.LayoutView):
             children.append(text("아직 없습니다. 카톡 양식의 **빈칸 채우기**에 이름을 넣으면 자동으로 기억합니다."))
         children.append(text(f"-# 나만 볼 수 있고, {CONTACT_DAYS}일 동안 쓰지 않으면 지워집니다. 전화번호는 저장하지 않습니다."))
         self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+class MemberModal(discord.ui.Modal):
+    """Add a member, or rename one when user_id is given."""
+
+    def __init__(self, bot, user_id: int | None = None):
+        super().__init__(title="대원 이름 고치기" if user_id else "대원 추가", timeout=900)
+        self.bot = bot
+        self.user_id = user_id
+        self.id_input = discord.ui.TextInput(placeholder="예: 123456789012345678", max_length=30)
+        self.name_input = discord.ui.TextInput(
+            placeholder="예: 홍길동", max_length=20, default=bot.safety.members().get(user_id) if user_id else None
+        )
+        if user_id is None:
+            self.add_item(discord.ui.Label(
+                text="Discord 사용자 ID", description="상대 프로필 ··· 메뉴의 'ID 복사하기'로 얻은 숫자입니다.",
+                component=self.id_input,
+            ))
+        self.add_item(discord.ui.Label(
+            text="본명", description=f"카톡 양식에 '작성자 : {AUTHOR_PREFIX} 본명'으로 들어갑니다.", component=self.name_input
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        if not await self.bot.is_admin(interaction):
+            return
+        text = await self.save()
+        await interaction.edit_original_response(view=MembersView(self.bot))
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    async def save(self) -> str:
+        name = member_name(self.name_input.value or "")
+        if not name:
+            return "⚠️ 본명을 입력해 주세요."
+        if self.user_id is not None:
+            self.bot.safety.save_member(self.user_id, name)
+            return f"✅ 이름을 **{name}**(으)로 바꿨습니다."
+        match = re.fullmatch(r"<@!?(\d{15,20})>|(\d{15,20})", (self.id_input.value or "").strip())
+        if not match:
+            return "⚠️ 사용자 ID는 15~20자리 숫자입니다. 아이디나 닉네임이 아닌 **숫자 ID**를 넣어 주세요."
+        user_id = int(match.group(1) or match.group(2))
+        try:
+            user = await self.bot.fetch_user(user_id)
+        except discord.NotFound:
+            return "⚠️ 그런 사용자가 없습니다. 숫자 ID를 다시 확인해 주세요."
+        except discord.HTTPException:
+            return "⚠️ Discord에서 사용자를 확인하지 못했습니다. 잠시 뒤 다시 해 주세요."
+        if user.bot:
+            return "⚠️ 봇은 대원으로 추가할 수 없습니다."
+        known = user_id in self.bot.safety.members()
+        self.bot.safety.save_member(user_id, name)
+        if known:
+            return f"✅ 이미 등록된 대원이라 이름만 **{name}**(으)로 바꿨습니다."
+        try:
+            await user.send(
+                f"👋 **{name}**님, 업무일지 도우미를 쓸 수 있게 되었습니다.\n"
+                "여기로 메모를 보내면 일지 문구와 카톡 양식으로 바꿔 드립니다. 사용법은 `/안전일지`입니다.\n"
+                "-# 보낸 내용은 AI(Anthropic)로 전송되고 봇 서버에 저장됩니다. 회사 보안 규정을 지켜 주세요."
+            )
+        except discord.HTTPException:
+            return (
+                f"✅ **{name}** 대원을 추가했습니다.\n⚠️ 그런데 DM을 보낼 수 없습니다. "
+                "대원이 봇과 같은 서버에 있는지, 서버 DM을 허용했는지 확인해 주세요."
+            )
+        return f"✅ **{name}** 대원을 추가하고 DM으로 안내를 보냈습니다. 바로 쓸 수 있습니다."
+
+
+class MembersView(discord.ui.LayoutView):
+    """Members and their names. Admins only."""
+
+    def __init__(self, bot, selected: int | None = None):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.selected = selected
+        text, row = discord.ui.TextDisplay, discord.ui.ActionRow
+        members = bot.safety.members()
+        lines = [f"**{name}**　<@{user_id}>" for user_id, name in list(members.items())[:25]]
+        children = [
+            text(f"# 👥 대원 관리\n등록한 사람만 업무일지 도우미를 쓸 수 있습니다. **{len(members)}명**"),
+            discord.ui.Separator(),
+            text("\n".join(lines) or "아직 없습니다. 아래 버튼으로 추가하세요. 본인도 추가하면 양식에 이름이 들어갑니다."),
+        ]
+        if members:
+            self.select = discord.ui.Select(placeholder="✏️ 고치거나 뺄 대원 고르기", options=[
+                discord.SelectOption(label=name, value=str(user_id), description=str(user_id), default=user_id == selected)
+                for user_id, name in list(members.items())[:25]
+            ])
+            self.select.callback = self.choose
+            children.append(row(self.select))
+        add = discord.ui.Button(label="대원 추가", emoji="➕", style=discord.ButtonStyle.success)
+        add.callback = self.add
+        buttons = [add]
+        if selected in members:
+            rename = discord.ui.Button(label="이름 고치기", emoji="✏️")
+            rename.callback = self.rename
+            remove = discord.ui.Button(label="빼기", emoji="🗑️", style=discord.ButtonStyle.danger)
+            remove.callback = self.remove
+            buttons += [rename, remove]
+        children += [
+            row(*buttons),
+            text("-# 일지는 각자 자기 것만 보입니다. AI 요금은 모두 봇 주인의 키로 나갑니다."),
+        ]
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.bot.is_admin(interaction)
+
+    async def choose(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(view=MembersView(self.bot, int(self.select.values[0])))
+
+    async def add(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(MemberModal(self.bot))
+
+    async def rename(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(MemberModal(self.bot, self.selected))
+
+    async def remove(self, interaction: discord.Interaction):
+        user_id, name = self.selected, self.bot.safety.members().get(self.selected, "대원")
+
+        async def confirm(confirmed: discord.Interaction) -> str:
+            self.bot.safety.remove_member(user_id)
+            await interaction.edit_original_response(view=MembersView(self.bot))
+            if self.bot.can_use_safety(user_id):
+                return f"**{name}** 이름을 뺐습니다. 호스팅 설정에도 등록된 사람이라 도우미는 계속 쓸 수 있습니다."
+            return f"**{name}** 대원을 뺐습니다. 이제 도우미를 쓸 수 없습니다."
+
+        await interaction.response.send_message(
+            f"**{name}** 대원을 뺄까요? 만들어 둔 일지는 지워지지 않고 {JOURNAL_DAYS}일 뒤 정리됩니다.",
+            view=ConfirmView(confirm), ephemeral=True,
+        )
 
 
 class AiModelView(discord.ui.LayoutView):
@@ -2266,7 +2455,7 @@ class SafetyReplyView(discord.ui.View):
 class SafetyGuideView(discord.ui.LayoutView):
     """The usage card. Buttons share custom_ids with SafetyReplyView, so old cards keep working."""
 
-    def __init__(self, bot, user_id: int):
+    def __init__(self, bot, user_id: int, admin: bool = False):
         super().__init__(timeout=None)
         now = today_kst()
         today, week = bot.safety.counts(user_id, now)
@@ -2321,7 +2510,11 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "**금요일 17시**　업무일지 PDF 백업\n"
                 "-# 처음 메모를 보내면 자동으로 켜집니다."
             ),
-            discord.ui.ActionRow(alert_button, reset_button, JournalMenuButton("model")),
+            discord.ui.ActionRow(alert_button, reset_button),
+            *([
+                line(), text("### ⚙️ 관리자"),
+                discord.ui.ActionRow(JournalMenuButton("members"), JournalMenuButton("model")),
+            ] if admin else []),
             line(),
             text(
                 "-# 🔒 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정을 지켜 주세요.\n"
