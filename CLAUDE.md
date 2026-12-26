@@ -69,3 +69,4 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - 옛 메시지의 선택 메뉴는 `JournalRestoreView`가 되살린다. `custom_id`(`safety:v1:*`)를 바꾸지 않는다.
 - PDF는 `safety_pdf.py`를 별도 프로세스로 실행해 만든다. 메모리를 약 50MB 쓰므로 봇 안에서 import하지 않는다.
 - AI 모델과 가격은 `AI_MODELS`에 있고, 선택은 settings의 `safety_model`에 저장한다. Haiku 5.5는 서버 `fallbacks`를 지원하지 않는다. 가격이 바뀌면 함께 고친다.
+- 업체별 담당자(`safety_contacts`)는 사용자가 직접 입력한 이름만 기억하고, 자동으로 넣으면 반드시 알린다. 저장된 이름을 힌트로 AI에 보내지 않는다(`contact_hint`는 칸 이름만 보낸다). 위반자는 기억하지 않는다.

@@ -662,6 +662,88 @@ class WorkflowTests(ProgressBase):
         self.assertEqual(self.assistant.due_backups(self.at(25, 18)), [])
 
 
+class ContactTests(ProgressBase):
+    FORM = f"{ENTRY}\n\n```\n{FULL_FORM}\n```\n📋 현장 부적합 1/3건"
+
+    async def fill(self, content, values):
+        client = SimpleNamespace(safety=self.assistant)
+        interaction = make_interaction(self.assistant, message=SimpleNamespace(content=content))
+        await SafetyReplyView(client).fill_blanks.callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        for key, item in modal.inputs.items():
+            item._value = values.get(key, item.default or "")
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await modal.on_submit(interaction)
+        return modal, interaction
+
+    async def test_names_are_remembered_and_filled_next_time(self):
+        chunks = await self.send(self.at(21), self.FORM, "CHENC 메모")
+        self.assertNotIn("자동으로 넣었습니다", chunks[-1])
+        _, interaction = await self.fill(chunks[1], {"samsung": "김하나 010-1234-5678", "violator": "박둘"})
+        self.assertIn("기억했습니다(삼성물산 담당자)", interaction.followup.send.await_args.args[0])
+        self.assertEqual(self.assistant.contacts(1)["chenc"]["values"], {"samsung": "김하나"})
+
+        other_name = self.FORM.replace("협력사명 : CHENC", "협력사명 : (주) Chenc")
+        chunks = await self.send(self.at(22), other_name, "chenc 다른 메모")
+        self.assertIn("- 삼성물산 : 김하나", chunks[1])
+        self.assertIn("- 위반자 : \n", chunks[1])
+        self.assertIn("1번 카톡 양식에", chunks[-1])
+        self.assertIn("삼성물산 담당자 김하나", chunks[-1])
+        # 저장된 이름은 힌트로 보내지 않는다.
+        sent = self.assistant.ask.await_args.args[0][-1]["content"]
+        self.assertIn("삼성물산 담당자", sent[-1]["text"])
+        self.assertNotIn("김하나", str(sent))
+
+        # 다른 업체와 다른 사용자에게는 넣지 않는다.
+        chunks = await self.send(self.at(22), self.FORM.replace("CHENC", "한국D"), "한국D 메모")
+        self.assertNotIn("김하나", chunks[1])
+        self.assertEqual(self.assistant.contacts(2), {})
+
+    async def test_wrong_name_can_be_corrected(self):
+        self.assistant.save_contacts(1, "CHENC", {"samsung": "김하나", "checker": "이셋", "leader": "최넷"})
+        chunks = await self.send(self.at(21), self.FORM)
+        modal, _ = await self.fill(chunks[1], {"samsung": "정다섯"})
+        self.assertEqual(list(modal.inputs), ["number", "violation", "violator", "samsung", "checker"])
+        self.assertEqual(modal.inputs["samsung"].default, "김하나")
+        self.assertEqual(self.assistant.contacts(1)["chenc"]["values"]["samsung"], "정다섯")
+        self.assertEqual(self.assistant.contacts(1)["chenc"]["values"]["leader"], "최넷")
+
+    async def test_only_typed_names_are_learned_from_answers(self):
+        answer = self.FORM.replace("- 삼성물산 : [확인 필요]", "- 삼성물산 : 김하나").replace("5. 팀리더 : ", "5. 팀리더 : 최넷")
+        await self.send(self.at(21), answer, "CHENC 메모, 삼성물산 김하나")
+        self.assertEqual(self.assistant.contacts(1)["chenc"]["values"], {"samsung": "김하나"})
+        unknown = answer.replace("협력사명 : CHENC", "협력사명 : [확인 필요]")
+        await self.send(self.at(21), unknown, "김하나")
+        self.assertEqual(len(self.assistant.contacts(1)), 1)
+
+    async def test_contacts_screen_edits_deletes_and_expires(self):
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assistant.save_contacts(1, "CHENC", {"samsung": "김하나", "leader": "최넷"})
+        client = SimpleNamespace(safety=self.assistant)
+        self.assertTrue(safety.ContactsView(client, 1).to_components())
+        self.assertTrue(safety.ContactsView(client, 2).to_components())
+        interaction = make_interaction(self.assistant)
+        with patch.object(safety.ContactSelect, "values", ["chenc"]):
+            await safety.ContactSelect(client, self.assistant.contacts(1)).callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        for key, value in {"samsung": "정다섯", "checker": "", "leader": ""}.items():
+            modal.inputs[key]._value = value
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await modal.on_submit(interaction)
+        self.assertEqual(self.assistant.contacts(1)["chenc"]["values"], {"samsung": "정다섯"})
+
+        await JournalMenuButton("forget").callback(interaction)
+        self.assertEqual(len(self.assistant.contacts(1)), 1)
+        await interaction.response.send_message.await_args.kwargs["view"].confirm.callback(interaction)
+        self.assertEqual(self.assistant.contacts(1), {})
+
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assistant.save_contacts(1, "CHENC", {"samsung": "김하나"})
+        with patch("safety.today_kst", return_value=datetime(2027, 4, 1, tzinfo=KST)):
+            self.assistant.purge_old()
+        self.assertEqual(self.assistant.contacts(1), {})
+
+
 class PdfTests(ProgressBase):
     async def test_pdf_files(self):
         self.assertIsNone(await self.assistant.pdf(1, self.at(25), "week"))

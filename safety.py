@@ -359,6 +359,30 @@ def missing_fields(form: str) -> list[str]:
     return missing
 
 
+CONTACT_FIELDS = ("samsung", "checker", "leader")  # 위반자는 건마다 다르므로 기억하지 않는다.
+CONTACT_DAYS = 90
+
+
+def field_value(form: str, key: str) -> str:
+    match = re.search(FORM_FIELDS[key][1], form)
+    return match.group(2).strip() if match and key not in missing_fields(form) else ""
+
+
+def clean_value(value: str) -> str:
+    return " ".join(PHONE_RE.sub("", value.replace("`", "'")).split())
+
+
+def form_contractor(form: str) -> str:
+    match = re.search(r"(?m)^2\. 협력사명[ \t]*:[ \t]*(.*)$", form)
+    name = match.group(1).strip() if match else ""
+    return "" if "[" in name else name[:80]
+
+
+def contractor_key(name: str) -> str:
+    """One key for "CHENC", "chenc " and "(주)CHENC"."""
+    return re.sub(r"\(주\)|㈜|주식회사|\s", "", name).lower()
+
+
 def fill_form(form: str, values: dict[str, str]) -> str:
     for key, value in values.items():
         value = PHONE_RE.sub("", value.replace("`", "'")).strip()
@@ -679,6 +703,15 @@ class SafetyAssistant:
                 day TEXT NOT NULL,
                 requests INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS safety_contacts (
+                user_id INTEGER NOT NULL,
+                contractor_key TEXT NOT NULL,
+                field TEXT NOT NULL,
+                contractor TEXT NOT NULL,
+                value TEXT NOT NULL,
+                last_used TEXT NOT NULL,
+                PRIMARY KEY (user_id, contractor_key, field)
+            );
             CREATE TABLE IF NOT EXISTS safety_cost (
                 month TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -781,6 +814,85 @@ class SafetyAssistant:
         with self.connection:
             oldest = (now - timedelta(days=JOURNAL_DAYS)).strftime("%Y-%m-%d")
             self.connection.execute("DELETE FROM safety_entries WHERE day < ?", (oldest,))
+            unused = (now - timedelta(days=CONTACT_DAYS)).strftime("%Y-%m-%d")
+            self.connection.execute("DELETE FROM safety_contacts WHERE last_used < ?", (unused,))
+
+    def contacts(self, user_id: int) -> dict[str, dict]:
+        """Saved contacts by contractor, most recently used first."""
+        result: dict[str, dict] = {}
+        for row in self.connection.execute(
+            "SELECT * FROM safety_contacts WHERE user_id = ? ORDER BY last_used DESC, contractor", (user_id,)
+        ):
+            item = result.setdefault(row["contractor_key"], {"contractor": row["contractor"], "values": {}})
+            item["values"][row["field"]] = row["value"]
+        return result
+
+    def save_contacts(self, user_id: int, contractor: str, values: dict[str, str]) -> list[str]:
+        """Remember the names for a contractor. An empty name forgets it. Return the saved fields."""
+        key, saved = contractor_key(contractor), []
+        if not key:
+            return saved
+        with self.connection:
+            for field in CONTACT_FIELDS:
+                if field not in values:
+                    continue
+                value = clean_value(values[field])[:60]
+                if value:
+                    self.connection.execute(
+                        "INSERT OR REPLACE INTO safety_contacts VALUES(?, ?, ?, ?, ?, ?)",
+                        (user_id, key, field, contractor, value, today_kst().strftime("%Y-%m-%d")),
+                    )
+                    saved.append(field)
+                else:
+                    self.connection.execute(
+                        "DELETE FROM safety_contacts WHERE user_id = ? AND contractor_key = ? AND field = ?",
+                        (user_id, key, field),
+                    )
+        return saved
+
+    def delete_contacts(self, user_id: int) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM safety_contacts WHERE user_id = ?", (user_id,))
+
+    def contact_hint(self, user_id: int, text: str) -> str | None:
+        """Tell the model which blanks the code will fill, without sending any name."""
+        compact = contractor_key(text)
+        lines = [
+            f"{item['contractor']}: {', '.join(FORM_FIELDS[field][0] for field in CONTACT_FIELDS if field in item['values'])}"
+            for key, item in self.contacts(user_id).items() if key in compact
+        ]
+        if not lines:
+            return None
+        return (
+            "[참고] 카톡 양식의 아래 칸은 봇이 나중에 채운다. 입력에 이름이 없으면 [확인 필요]로 두고 "
+            "확인사항에서 묻지 않는다.\n" + "\n".join(lines)
+        )
+
+    def apply_contacts(self, user_id: int, question: str, answer: str) -> tuple[str, list[str]]:
+        """Fill the blank contacts of each form, and remember names the user typed in the memo."""
+        notes = []
+
+        def update(match: re.Match) -> str:
+            form = match.group(2)
+            contractor = form_contractor(form)
+            # 캡처를 잘못 읽은 이름은 기억하지 않도록, 사용자가 글로 적은 이름만 기억한다.
+            typed = {
+                field: value for field in CONTACT_FIELDS
+                if (value := field_value(form, field)) and value in question
+            }
+            self.save_contacts(user_id, contractor, typed)
+            known = self.contacts(user_id).get(contractor_key(contractor), {}).get("values", {})
+            blanks = {field: known[field] for field in missing_fields(form) if field in known}
+            if not blanks:
+                return match.group(0)
+            self.save_contacts(user_id, contractor, blanks)  # 사용한 날짜를 갱신한다.
+            names = ", ".join(f"{FORM_FIELDS[field][0]} {value}" for field, value in blanks.items())
+            numbers = re.findall(r"(?m)^■\s*(\d+)번", answer[:match.start()])
+            label = f"{numbers[-1]}번 " if numbers else ""
+            notes.append(f"{label}카톡 양식에 {contractor} 담당자를 자동으로 넣었습니다({names}). 맞는지 확인해 주세요.")
+            return f"{match.group(1)}{fill_form(form, blanks)}{match.group(3)}"
+
+        return re.sub(r"(?ms)(^```[^\n]*\n)(.*?)(\n```)", update, answer), notes
 
     def save_entries(self, user_id: int, day: str, answer: str) -> list[str]:
         """Save the log entries of an answer and return notes about them."""
@@ -1130,9 +1242,12 @@ class SafetyAssistant:
             if "추천" in text and (used := self.week_hazards(user_id, now)):
                 summary = ", ".join(f"{hazard} {total}건" for hazard, total in used.items())
                 history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
+            if hint := self.contact_hint(user_id, text):
+                history[-1]["content"].append({"type": "text", "text": hint})
             answer = review_output(await self.ask(history, now))
+            answer, contact_notes = self.apply_contacts(user_id, text, answer)
             self.save_turn(user_id, day, text, answer)
-            notes = self.finish(user_id, day, text, answer)
+            notes = self.finish(user_id, day, text, answer) + contact_notes
             return split_reply(replace_count(answer, self.status_text(user_id, now), notes))
 
     def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
@@ -1158,8 +1273,11 @@ class SafetyAssistant:
         )
         content = [*images, {"type": "text", "text": text or "캡처를 변환해 줘"}, {"type": "text", "text": note}]
         when = datetime(target.year, target.month, target.day, 12, tzinfo=KST)
+        if hint := self.contact_hint(user_id, text):
+            content.append({"type": "text", "text": hint})
         answer = review_output(await self.ask([{"role": "user", "content": content}], when))
-        notes = self.finish(user_id, day, text, answer)
+        answer, contact_notes = self.apply_contacts(user_id, text, answer)
+        notes = self.finish(user_id, day, text, answer) + contact_notes
         if any(parse_entries(answer).values()):
             notes.insert(0, f"{day_label(day)} 업무일지에 저장했습니다.")
         return split_reply(replace_count(answer, self.status_text(user_id, when), notes))
@@ -1294,20 +1412,28 @@ async def send_pdf(bot, interaction: discord.Interaction, scope: str) -> None:
 
 
 class FormFillModal(discord.ui.Modal):
-    """Ask for the blanks of a KakaoTalk form. Discord allows five inputs, so a sixth waits for the next press."""
+    """Ask for the blanks of a KakaoTalk form. Discord allows five inputs, so a sixth waits for the next press.
 
-    def __init__(self, bot, content: str, missing: list[str]):
+    Spare inputs show values that are already there, so a wrong name can be corrected.
+    """
+
+    def __init__(self, bot, content: str):
         super().__init__(title="카톡 양식 채우기", timeout=900)
         self.bot = bot
         self.content = content
         self.inputs = {}
-        for key in missing[:5]:
+        form = copy_parts(content)[0]
+        missing = missing_fields(form)
+        filled = [key for key in (*CONTACT_FIELDS, "violator", "number", "violation") if field_value(form, key)]
+        for key in [*missing, *filled][:5]:
+            limit = 300 if key == "violation" else 60
             self.inputs[key] = discord.ui.TextInput(
-                required=False, max_length=300 if key == "violation" else 60,
+                default=field_value(form, key)[:limit] or None,
+                required=False, max_length=limit,
                 style=discord.TextStyle.paragraph if key == "violation" else discord.TextStyle.short,
             )
             self.add_item(discord.ui.Label(
-                text=FORM_FIELDS[key][0], description="모르면 비워 두세요.", component=self.inputs[key]
+                text=FORM_FIELDS[key][0], description="모르면 비워 두세요." if key in missing else "이미 들어간 값입니다. 틀리면 고쳐 주세요.", component=self.inputs[key]
             ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -1319,6 +1445,9 @@ class FormFillModal(discord.ui.Modal):
             await interaction.response.send_message("내용이 너무 깁니다. 조금 줄여서 다시 입력해 주세요.", ephemeral=True)
             return
         await interaction.response.edit_message(content=content)
+        contacts = {key: values[key] for key in CONTACT_FIELDS if clean_value(values.get(key) or "")}
+        contractor = form_contractor(filled)
+        saved = self.bot.safety.save_contacts(interaction.user.id, contractor, contacts)
         if filled == form:
             return
         number = re.search(r"(\d+)번 카톡 양식", content)
@@ -1328,6 +1457,9 @@ class FormFillModal(discord.ui.Modal):
         )
         left = [FORM_FIELDS[key][0] for key in missing_fields(filled)]
         text = f"채웠습니다. 남은 칸: {', '.join(left)}" if left else "✅ 빈칸을 모두 채웠습니다."
+        if saved:
+            labels = ", ".join(FORM_FIELDS[key][0] for key in saved)
+            text += f"\n👤 {contractor} 담당자로 기억했습니다({labels}). 다음부터 자동으로 들어갑니다."
         await interaction.followup.send(text, ephemeral=True)
 
 
@@ -1473,11 +1605,12 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget)"
 ):
     LABELS = {
         "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
         "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"), "model": ("AI 모델·비용", "🤖"),
+        "contacts": ("담당자", "👤"), "forget": ("모두 지우기", "🗑️"),
     }
 
     def __init__(self, action: str, count: int = 0):
@@ -1496,6 +1629,19 @@ class JournalMenuButton(
         if self.action == "excel":
             await send_workbook(bot, interaction)
             return
+        if self.action == "contacts":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await interaction.followup.send(view=ContactsView(bot, interaction.user.id), ephemeral=True)
+            return
+        if self.action == "forget":
+            async def forget(confirmed: discord.Interaction) -> str:
+                bot.safety.delete_contacts(confirmed.user.id)
+                return "저장된 담당자를 모두 지웠습니다."
+
+            await interaction.response.send_message(
+                "저장된 담당자를 **모두** 지울까요? 되돌릴 수 없습니다.", view=ConfirmView(forget), ephemeral=True
+            )
+            return
         if self.action == "model":
             await interaction.response.defer(ephemeral=True, thinking=True)
             if await bot.is_admin(interaction):
@@ -1509,6 +1655,72 @@ class JournalMenuButton(
         await interaction.response.defer()
         view = JournalView if self.action == "home" else ImproveView
         await interaction.edit_original_response(view=view(bot, interaction.user.id))
+
+
+class ContactEditModal(discord.ui.Modal):
+    def __init__(self, bot, contractor: str, values: dict[str, str]):
+        super().__init__(title=f"{contractor[:30]} 담당자", timeout=900)
+        self.bot = bot
+        self.contractor = contractor
+        self.inputs = {}
+        for key in CONTACT_FIELDS:
+            self.inputs[key] = discord.ui.TextInput(default=values.get(key), required=False, max_length=60)
+            self.add_item(discord.ui.Label(
+                text=FORM_FIELDS[key][0], description="비우면 저장된 이름을 지웁니다.", component=self.inputs[key]
+            ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        values = {key: item.value or "" for key, item in self.inputs.items()}
+        self.bot.safety.save_contacts(interaction.user.id, self.contractor, values)
+        await interaction.edit_original_response(view=ContactsView(self.bot, interaction.user.id))
+
+
+class ContactSelect(discord.ui.Select):
+    def __init__(self, bot, contacts: dict[str, dict]):
+        options = [
+            discord.SelectOption(label=item["contractor"], value=key[:100]) for key, item in list(contacts.items())[:25]
+        ]
+        super().__init__(
+            custom_id="safety:v1:contact", placeholder="✏️ 고치거나 지울 업체 고르기",
+            options=options or [discord.SelectOption(label="기록 없음", value="-")],
+        )
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
+        item = self.bot.safety.contacts(interaction.user.id).get(self.values[0])
+        if item is None:
+            await interaction.response.send_message("이미 지워진 업체입니다.", ephemeral=True)
+            return
+        await interaction.response.send_modal(ContactEditModal(self.bot, item["contractor"], item["values"]))
+
+
+class ContactsView(discord.ui.LayoutView):
+    """Names the bot fills in for each contractor."""
+
+    def __init__(self, bot, user_id: int):
+        super().__init__(timeout=600)
+        text = discord.ui.TextDisplay
+        contacts = bot.safety.contacts(user_id)
+        children = [text("# 👤 담당자\n업체 이름이 같으면 카톡 양식의 빈칸에 자동으로 들어갑니다."), discord.ui.Separator()]
+        if contacts:
+            lines = [
+                f"**{item['contractor']}**\n-# " + " · ".join(
+                    f"{FORM_FIELDS[key][0]} {item['values'][key]}" for key in CONTACT_FIELDS if key in item["values"]
+                )
+                for item in list(contacts.values())[:12]
+            ]
+            if len(contacts) > 12:
+                lines.append(f"-# 외 {len(contacts) - 12}곳")
+            children += [
+                text("\n".join(lines)), discord.ui.ActionRow(ContactSelect(bot, contacts)),
+                discord.ui.ActionRow(JournalMenuButton("forget")),
+            ]
+        else:
+            children.append(text("아직 없습니다. 카톡 양식의 **빈칸 채우기**에 이름을 넣으면 자동으로 기억합니다."))
+        children.append(text(f"-# 나만 볼 수 있고, {CONTACT_DAYS}일 동안 쓰지 않으면 지워집니다. 전화번호는 저장하지 않습니다."))
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
 
 
 class AiModelView(discord.ui.LayoutView):
@@ -1559,7 +1771,8 @@ class JournalRestoreView(discord.ui.LayoutView):
 
     def __init__(self, bot):
         super().__init__(timeout=None)
-        for select in (JournalDaySelect(bot, []), EntryEditSelect(bot, []), ImproveSelect(bot, [])):
+        for select in (JournalDaySelect(bot, []), EntryEditSelect(bot, []), ImproveSelect(bot, []),
+                       ContactSelect(bot, {})):
             self.add_item(discord.ui.ActionRow(select))
 
 
@@ -1779,14 +1992,7 @@ class SafetyReplyView(discord.ui.View):
     )
     async def fill_blanks(self, interaction: discord.Interaction, button: discord.ui.Button):
         # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
-        content = interaction.message.content
-        missing = missing_fields(copy_parts(content)[0])
-        if missing:
-            await interaction.response.send_modal(FormFillModal(self.bot, content, missing))
-        else:
-            await interaction.response.send_message(
-                "빈칸이 없습니다. 고칠 내용은 `1번 확인자 바꿔줘`처럼 보내 주세요.", ephemeral=True
-            )
+        await interaction.response.send_modal(FormFillModal(self.bot, interaction.message.content))
 
     @discord.ui.button(label="업무일지 보기", emoji="📒", custom_id="safety:v1:journal")
     async def show_journal(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1850,7 +2056,7 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "`12/22 일지`　그날 일지\n`검색 스토퍼`　지난 일지 찾기\n"
                 "`어제 7F 대차 스토퍼 미체결`　어제 일지에 추가"
             ),
-            discord.ui.ActionRow(journal_button),
+            discord.ui.ActionRow(journal_button, JournalMenuButton("contacts")),
             line(),
             text(
                 f"### 🔔 평일 알림 · {alerts}\n"
@@ -1862,7 +2068,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             line(),
             text(
                 "-# 🔒 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정을 지켜 주세요.\n"
-                f"-# 🗑️ 메모와 카톡 양식은 다음 날 지워지고, 일지 문구만 {JOURNAL_DAYS}일 보관합니다.\n"
+                f"-# 🗑️ 메모와 카톡 양식은 다음 날 지워지고, 일지 문구와 담당자 이름만 {JOURNAL_DAYS}일 보관합니다.\n"
                 "-# ✅ 일지에 넣기 전에 내용을 꼭 확인해 주세요."
             ),
             accent_color=discord.Color.from_rgb(255, 176, 0),
