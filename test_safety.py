@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import anthropic
+import discord
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import safety
 from bot import Database, ShuffleBot, bot as discord_bot, on_message
-from safety import KST, SafetyAssistant, SafetyError, SafetyReplyView, copy_parts, review_output, split_reply
+from safety import KST, SafetyAssistant, SafetyError, SafetyGuideView, SafetyReplyView, copy_parts, review_output, split_reply
 
 ENTRY = "■ 1번 (현장 부적합 사항) 대차 보양\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도·조언 실시"
 FORM = "```\n[부적합 현황공유] 1226-안전 [번호]\n1. 작성자 : JK\n```"
@@ -306,6 +307,30 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(chunks[2].startswith("💡 **전문가 보완**"))
         self.assertTrue(chunks[3].startswith("⚠"))
         self.assertFalse(any("다른 모서리" in part for part in copy_parts(chunks[0])))
+
+    async def test_guide_card_shows_progress_and_working_buttons(self):
+        client = SimpleNamespace(safety=self.assistant)
+        await self.send(self.at(21), REPLY)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            view = SafetyGuideView(client, 1)
+        texts = [item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)]
+        self.assertLess(sum(map(len, texts)), 4000)
+        self.assertIn("🟩⬜⬜　**1** / 3건", texts[1])
+        self.assertTrue(any("평일 알림 · 켜짐" in text for text in texts))
+        self.assertTrue(view.is_persistent())
+        self.assertTrue(view.to_components())
+        buttons = {i.custom_id: i for i in view.walk_children() if isinstance(i, discord.ui.Button)}
+        self.assertEqual(set(buttons), {"safety:v1:alerts", "safety:v1:reset"})
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=1), response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await buttons["safety:v1:alerts"].callback(interaction)
+        self.assertFalse(self.assistant.alerts_enabled(1))
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await buttons["safety:v1:reset"].callback(interaction)
+        self.assertEqual(self.assistant.counts(1, self.at(21)), (0, 0))
+        self.assertEqual(safety.progress_bar(20, 15, 5), "🟩" * 5)
 
     def test_themes_use_valid_hazards(self):
         self.assertEqual(len(safety.DAILY_THEMES), 5)

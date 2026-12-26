@@ -469,9 +469,12 @@ class SafetyAssistant:
         ).fetchall()
         return {row["hazard"]: row["total"] for row in rows}
 
-    def toggle_alerts(self, user_id: int) -> bool:
+    def alerts_enabled(self, user_id: int) -> bool:
         row = self.connection.execute("SELECT enabled FROM safety_alerts WHERE user_id = ?", (user_id,)).fetchone()
-        enabled = not (row and row["enabled"])
+        return bool(row and row["enabled"])
+
+    def toggle_alerts(self, user_id: int) -> bool:
+        enabled = not self.alerts_enabled(user_id)
         with self.connection:
             self.connection.execute(
                 "INSERT INTO safety_alerts(user_id, enabled) VALUES(?, ?) "
@@ -674,6 +677,27 @@ class SafetyAssistant:
             await self.client.close()
 
 
+def progress_bar(count: int, goal: int, width: int | None = None) -> str:
+    width = width or goal
+    filled = min(width, count * width // goal)
+    return "🟩" * filled + "⬜" * (width - filled)
+
+
+async def reset_today(bot, interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await bot.safety.reset(interaction.user.id)
+    await interaction.followup.send("오늘 기록과 오늘 건수를 지웠습니다. 다음 건은 1번부터 시작합니다.", ephemeral=True)
+
+
+async def switch_alerts(bot, interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    if bot.safety.toggle_alerts(interaction.user.id):
+        text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수를 DM으로 보냅니다."
+    else:
+        text = "🔕 알림을 껐습니다."
+    await interaction.followup.send(text, ephemeral=True)
+
+
 class SafetyReplyView(discord.ui.View):
     """Persistent buttons. A copy button is added only to log entries and KakaoTalk forms."""
 
@@ -697,31 +721,62 @@ class SafetyReplyView(discord.ui.View):
 
     @discord.ui.button(label="오늘 기록 초기화", emoji="🔄", custom_id="safety:v1:reset")
     async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.bot.safety.reset(interaction.user.id)
-        await interaction.followup.send("오늘 기록과 오늘 건수를 지웠습니다. 다음 건은 1번부터 시작합니다.", ephemeral=True)
+        await reset_today(self.bot, interaction)
 
     @discord.ui.button(label="알림 켜기/끄기", emoji="🔔", custom_id="safety:v1:alerts")
     async def toggle_alerts(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        if self.bot.safety.toggle_alerts(interaction.user.id):
-            text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수를 DM으로 보냅니다."
-        else:
-            text = "🔕 알림을 껐습니다."
-        await interaction.followup.send(text, ephemeral=True)
+        await switch_alerts(self.bot, interaction)
 
 
-GUIDE = (
-    "**안전감시단 도우미 사용법**\n"
-    "봇에게 **DM으로** 아래처럼 보내면 됩니다.\n"
-    "- **메모**: `P4L 7F F56 OO이엔지 대차 모서리 보양 터짐, 작업자한테 말함`\n"
-    "  → 일지 문구 + 카톡 양식. 여러 건은 한 줄에 한 건씩.\n  복사할 때는 **복사용으로 받기**를 누르면 기호 없이 건별로 옵니다.\n"
-    "- **카톡 양식 글이나 캡처** → 일지 문구\n"
-    "- **추천 + 위치나 작업**: `추천 고소작업대` → 점검 항목 5개\n"
-    "- **수정**: `1번 위치 8F로 바꿔줘` → 바뀐 건만 다시\n"
-    "- **보완 반영**: `1번 보완 반영해줘` → 💡 전문가 의견을 문구에 반영\n\n"
-    "평일 07시에 점검 주제, 15시에 남은 건수를 알려 줍니다. 처음 메모를 보내면 켜집니다.\n"
-    "번호와 건수는 하루 동안 이어지고, 글은 다음 날 자동으로 지워집니다. 주간 집계용으로 번호와 재해유형만 그 주까지 남습니다.\n"
-    "보낸 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정에 맞게 사용하고, "
-    "일지에 넣기 전에 내용을 꼭 확인해 주세요."
-)
+class SafetyGuideView(discord.ui.LayoutView):
+    """The usage card. Buttons share custom_ids with SafetyReplyView, so old cards keep working."""
+
+    def __init__(self, bot, user_id: int):
+        super().__init__(timeout=None)
+        now = today_kst()
+        today, week = bot.safety.counts(user_id, now)
+        alerts = "켜짐" if bot.safety.alerts_enabled(user_id) else "꺼짐"
+
+        alert_button = discord.ui.Button(label="알림 켜기/끄기", emoji="🔔", custom_id="safety:v1:alerts")
+        alert_button.callback = lambda interaction: switch_alerts(bot, interaction)
+        reset_button = discord.ui.Button(label="오늘 기록 초기화", emoji="🔄", custom_id="safety:v1:reset")
+        reset_button.callback = lambda interaction: reset_today(bot, interaction)
+
+        text, line = discord.ui.TextDisplay, discord.ui.Separator
+        self.add_item(discord.ui.Container(
+            text("# 🦺 안전감시단 도우미\n봇에게 **DM**으로 보내면 일지와 카톡 문구로 바꿔 드립니다."),
+            text(
+                f"**오늘**　{progress_bar(today, DAILY_GOAL)}　**{today}** / {DAILY_GOAL}건\n"
+                f"**이번 주**　{progress_bar(week, WEEKLY_GOAL, 5)}　**{week}** / {WEEKLY_GOAL}건"
+            ),
+            line(),
+            text(
+                "### 📝 메모 보내기\n"
+                "```\nP4L 7F F56 OO이엔지 대차 모서리 보양 터짐, 작업자한테 말함\n```\n"
+                "→ **일지 문구 + 카톡 양식 + 전문가 보완**\n"
+                "-# 위치 · 업체 · 위반내용 · 조치를 적어 주세요. 여러 건은 한 줄에 한 건씩."
+            ),
+            text("### 📷 카톡 양식 보내기\n글이나 캡처(최대 5장)를 보내면\n→ **일지 문구**"),
+            line(),
+            text(
+                "### 💬 이렇게도 말해 보세요\n"
+                "`추천 고소작업대`\n-# 볼 만한 점검 항목 5개\n"
+                "`1번 위치 8F로 바꿔줘`\n-# 바뀐 건만 다시 작성\n"
+                "`1번 보완 반영해줘`\n-# 전문가 의견을 문구에 반영\n"
+                "`2번 삭제해줘`\n-# 건수에서도 제외"
+            ),
+            line(),
+            text(
+                f"### 🔔 평일 알림 · {alerts}\n"
+                "**07시**　오늘의 점검 주제\n**15시**　남은 건수 (3건을 채우면 안 옵니다)\n"
+                "-# 처음 메모를 보내면 자동으로 켜집니다."
+            ),
+            discord.ui.ActionRow(alert_button, reset_button),
+            line(),
+            text(
+                "-# 🔒 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정을 지켜 주세요.\n"
+                "-# 🗑️ 글은 다음 날 지워지고, 번호와 재해유형만 그 주까지 남습니다.\n"
+                "-# ✅ 일지에 넣기 전에 내용을 꼭 확인해 주세요."
+            ),
+            accent_color=discord.Color.from_rgb(255, 176, 0),
+        ))

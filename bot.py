@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from safety import GUIDE, SafetyAssistant, SafetyError, SafetyReplyView, is_copyable  # noqa: E402  (.env를 먼저 읽어야 함)
+from safety import SafetyAssistant, SafetyError, SafetyGuideView, SafetyReplyView, is_copyable  # noqa: E402  (.env를 먼저 읽어야 함)
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -1547,7 +1547,7 @@ async def safety_guide(interaction: discord.Interaction):
     if not bot.can_use_safety(interaction.user.id):
         await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
         return
-    await interaction.response.send_message(GUIDE, view=SafetyReplyView(bot, copy=False), ephemeral=True)
+    await interaction.response.send_message(view=SafetyGuideView(bot, interaction.user.id), ephemeral=True)
 
 
 @bot.tree.command(name="도움말", description="봇 명령어와 사용 방법을 확인합니다.")
