@@ -17,7 +17,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from safety import SafetyAssistant, SafetyError, SafetyGuideView, SafetyReplyView, is_copyable  # noqa: E402  (.env를 먼저 읽어야 함)
+from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
+    JournalButton, JournalDayView, JournalView, SafetyAssistant, SafetyError, SafetyGuideView,
+    SafetyReplyView, is_copyable, open_journal, requested_journal,
+)
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -975,7 +978,7 @@ class ShuffleBot(commands.Bot):
             for worker_id in range(3)
         ]
         self.add_view(CodeView(self))
-        self.add_dynamic_items(CopyCodeButton, EnterCodeButton, DismissLinkButton)
+        self.add_dynamic_items(CopyCodeButton, EnterCodeButton, DismissLinkButton, JournalButton)
         self.add_view(
             CodePanelView(
                 self,
@@ -984,6 +987,7 @@ class ShuffleBot(commands.Bot):
         )
         self.add_view(CodeDMView(self, {"id": 0, "code": "TEST2026"}))
         self.add_view(SafetyReplyView(self))
+        self.add_view(JournalView(self))
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
@@ -1486,6 +1490,12 @@ class ShuffleBot(commands.Bot):
         await self.wait_until_ready()
 
     async def handle_safety_dm(self, message: discord.Message) -> None:
+        day = None if message.attachments else requested_journal(message.content, datetime.now(KST))
+        if day is not None:
+            user_id = message.author.id
+            view = JournalDayView(self, user_id, day) if day else JournalView(self, user_id)
+            await message.channel.send(view=view)
+            return
         try:
             async with message.channel.typing():
                 chunks = await self.safety.answer(message)
@@ -1498,7 +1508,7 @@ class ShuffleBot(commands.Bot):
             return
         for index, chunk in enumerate(chunks, start=1):
             copy, last = is_copyable(chunk), index == len(chunks)
-            view = SafetyReplyView(self, copy=copy, reset=last, alerts=False) if copy or last else None
+            view = SafetyReplyView(self, copy=copy, reset=last, alerts=False, journal=last) if copy or last else None
             await message.channel.send(
                 chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
             )
@@ -1550,6 +1560,14 @@ async def safety_guide(interaction: discord.Interaction):
     await interaction.response.send_message(view=SafetyGuideView(bot, interaction.user.id), ephemeral=True)
 
 
+@bot.tree.command(name="업무일지", description="날짜별로 저장된 안전 업무일지를 봅니다.")
+async def journal_command(interaction: discord.Interaction):
+    if not bot.can_use_safety(interaction.user.id):
+        await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
+        return
+    await open_journal(bot, interaction)
+
+
 @bot.tree.command(name="도움말", description="봇 명령어와 사용 방법을 확인합니다.")
 async def help_command(interaction: discord.Interaction):
     if not await bot.require_admin(interaction):
@@ -1565,6 +1583,7 @@ async def help_command(interaction: discord.Interaction):
         "`/상태` 봇 상태 확인\n"
         "`/코드등록` 링크로 올라온 글의 코드를 직접 입력해 전송\n"
         "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
+        "`/업무일지` 날짜별 업무일지 보기와 복사\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,

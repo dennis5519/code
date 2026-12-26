@@ -20,7 +20,7 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - UI: `CodePanelView`(현재 패널), `CopyCodeButton`(DynamicItem), `PreferenceView`, `RecordPager`.
   `CodeView`는 예전 메시지의 버튼 호환용. `CodeDMView`는 DM 카드, `PreferenceModal`은 설정 팝업.
 - `ShuffleBot`: 폴링, catch-up, 전송, DM 워커 3개.
-- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 12개(`/안전일지` 외에는 관리자 전용). 패널 버튼은 누구나 사용.
+- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 13개(`/안전일지`, `/업무일지` 외에는 관리자 전용). 패널 버튼은 누구나 사용.
 
 ## 동작 흐름
 
@@ -59,5 +59,7 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - 건수는 AI가 쓴 값 대신 `parse_entries`가 센 값(`safety_entries`)을 보여 준다. 아침 주제(`DAILY_THEMES`)는 AI를 부르지 않는다.
 - AI 출력은 `■ N번` 형식 그대로 두고, 화면 모양(제목, 항목, 순서)은 `split_reply`가 만든다. 복사용 글은 `copy_parts`가 기호를 뺀다.
 - 사실을 지어내지 않는 것이 최우선이다. 반드시 지켜야 할 규칙(전화번호, 재해유형, 금지어)은 `review_output`이 코드로 다시 검사한다.
-- 업무 내용은 당일 기록만 DB에 두고(번호와 재해유형만 그 주까지), 사진은 저장하지 않으며, 로그에 내용을 남기지 않는다.
+- 업무 내용은 당일 기록만 DB에 두고(완성된 일지 문구만 `safety_entries`에 90일), 사진은 저장하지 않으며, 로그에 내용을 남기지 않는다.
 - `anthropic`은 메모리를 약 60MB 쓰므로 처음 사용할 때만 import한다.
+- 같은 날 중복은 지우지 않고 `duplicate_of`로 표시해 일지와 건수에서 뺀다. 층, 열, 수량, 방향이 다르면 다른 건이다(`same_finding`).
+- 업무일지함(`JournalView`, `JournalDayView`)은 본인 기록만 보여 준다. 삭제는 항상 `ConfirmView`로 다시 묻는다.
