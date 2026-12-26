@@ -21,11 +21,11 @@ from safety import (
     search_words, split_date, split_reply,
 )
 
-ENTRY = "■ 1번 (현장 부적합 사항) 대차 보양\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도·조언 실시"
+ENTRY = "■ 1번 (현장 부적합 사항) 대차 보양\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도 및 조언"
 FORM = "```\n[부적합 현황공유] 1226-안전 [번호]\n1. 작성자 : JK\n```"
 ENTRY_VIEW = (
     "### 1. 대차 보양\n-# 현장 부적합 사항\n* **점검내용**: 7F 충돌 위험 확인\n* **재해유형**: 충돌\n"
-    "* **협력사명**: OO이엔지\n* **조치결과**: 지도·조언 실시"
+    "* **협력사명**: OO이엔지\n* **조치결과**: 지도 및 조언"
 )
 REPLY = f"{ENTRY}\n\n{FORM}\n\n⚠ 확인사항: 1번 담당자\n📋 현장 부적합 1/3건"
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
@@ -86,11 +86,58 @@ class FormattingTests(unittest.TestCase):
         for number in ("010-1234-5678", "01012345678", "+82 10 1234 5678"):
             self.assertNotIn("5678", review_output(f"확인자 : 김OO {number}"))
         self.assertIn("1612345678", review_output("장비번호 1612345678"))
-        bad = ENTRY.replace("재해유형: 충돌", "재해유형: 넘어짐").replace("지도·조언", "정리정돈 지도·조언")
+        bad = ENTRY.replace("재해유형: 충돌", "재해유형: 넘어짐").replace("지도 및 조언", "정리정돈 지도 및 조언")
         reviewed = review_output(bad)
         self.assertIn("1번 재해유형 '넘어짐'", reviewed)
         self.assertIn("정리정돈", reviewed.split("자동 검사")[1])
         self.assertNotIn("자동 검사", review_output("[부적합 현황공유] 1226-안전 12\n3. 위치 : P4L 7F F/56"))
+
+
+class FixedEndingTests(unittest.TestCase):
+    def test_inspection_always_ends_with_confirm(self):
+        for text in ("충돌 위험 확인", "충돌 위험 확인.", "충돌 위험 확인함", "충돌 위험 확인 됨", "충돌 위험", "충돌 위험이 있음"):
+            self.assertEqual(safety.fix_inspection(text), "충돌 위험 확인", text)
+        self.assertEqual(safety.fix_inspection(""), "")
+
+    def test_action_always_ends_with_guidance(self):
+        base = "관리자에게 스토퍼 체결 방법에 대해"
+        for ending in ("지도 및 조언", "지도·조언 실시", "지도 및 조언 실시함.", "지도", "조언 및 지도 완료", "지도/조언을 했음", ""):
+            self.assertEqual(safety.fix_action(f"{base} {ending}"), f"{base} 지도 및 조언", ending)
+        self.assertEqual(safety.fix_action("관리자에게 보양하도록"), "관리자에게 보양하도록 지도 및 조언")
+        self.assertEqual(safety.fix_action("작업자에게 전달"), "작업자에게 전달, 지도 및 조언")
+        for tail in (", 개선 상태 확인", " 및 개선 상태 확인함", " 후 개선 확인."):
+            fixed = safety.fix_action(f"{base} 지도 및 조언{tail}")
+            self.assertEqual(fixed, f"개선 상태 확인 및 {base} 지도 및 조언")
+            self.assertEqual(safety.fix_action(fixed), fixed)
+        self.assertEqual(safety.fix_action(""), "")
+
+    def test_answer_and_changes_are_shown_clearly(self):
+        answer = (
+            "■ 1번 (현장 부적합 사항) 대차\n점검내용: 7F 충돌 위험 확인됨\n재해유형: 충돌\n협력사명: CHENC\n"
+            "조치결과(초안): 관리자에게 보양하도록 지도·조언 실시\n\n```\n조치결과: 그대로\n```\n\n"
+            "🔧 표현 변경:\n- 1번: 보양 터짐 → 보양재 파손 (현장 표준 용어)\n- 1번: 안 채움 -> 미체결\n- 2번: 사진 → 개구부 덮개 미설치\n\n"
+            "💡 전문가 보완:\n- 1번: 다른 모서리도 확인해 보세요.\n📋 현장 부적합 1/3건"
+        )
+        chunks = split_reply(review_output(answer))
+        self.assertIn("* **점검내용**: 7F 충돌 위험 확인\n", chunks[0])
+        self.assertTrue(chunks[0].endswith("* **조치결과(초안)**: 관리자에게 보양하도록 지도 및 조언"))
+        self.assertIn("조치결과: 그대로", chunks[1])
+        self.assertEqual(chunks[2], (
+            "🔧 **이렇게 바꿨습니다**\n**1번**\n* 보양 터짐 → **보양재 파손**\n-# 　현장 표준 용어\n"
+            "* 안 채움 → **미체결**\n**2번**\n* 사진 → **개구부 덮개 미설치**"
+        ))
+        self.assertTrue(chunks[3].startswith("💡"))
+        self.assertFalse(safety.is_copyable(chunks[2]))
+        self.assertEqual(split_reply("🔧 표현 변경:\n📋 1/3"), ["📋 1/3"])
+
+    def test_saved_entries_are_updated_once(self):
+        database = Database(Path(":memory:"))
+        self.addCleanup(database.connection.close)
+        assistant = SafetyAssistant(database.connection, None)
+        assistant.save_entries(1, "2026-12-21", ENTRY)
+        database.connection.execute("UPDATE safety_entries SET action = '관리자에게 지도·조언 실시, 개선 상태 확인'")
+        again = SafetyAssistant(database.connection, None)
+        self.assertEqual(again.day_entries(1, "2026-12-21")[0]["action"], "개선 상태 확인 및 관리자에게 지도 및 조언")
 
 
 class AssistantTests(unittest.IsolatedAsyncioTestCase):
@@ -557,7 +604,7 @@ class WorkflowTests(ProgressBase):
 
     async def test_code_checks_names_and_protective_gear(self):
         gear = ENTRY.replace("7F", "안전모 미착용 7F")
-        named = gear.replace("1번", "2번").replace("7F", "8F").replace("지도·조언", "홍길동에게 지도·조언")
+        named = gear.replace("1번", "2번").replace("7F", "8F").replace("지도 및 조언", "홍길동에게 지도 및 조언")
         form = FULL_FORM.replace("- 확인자 : [확인 필요]", "- 확인자 : 홍길동 반장")
         chunks = await self.send(self.at(21), f"{gear}\n\n{named}\n```\n{form}\n```")
         self.assertIn("2번 일지에 사람 이름으로 보이는 '홍길동'", chunks[-1])
@@ -627,7 +674,7 @@ class WorkflowTests(ProgressBase):
             await select.callback(interaction)
             await select.callback(interaction)
         rows = self.assistant.day_entries(1, "2026-12-21")
-        self.assertEqual([row["action"] for row in rows], ["지도·조언 실시, 개선 상태 확인", "지도·조언 실시"])
+        self.assertEqual([row["action"] for row in rows], ["개선 상태 확인 및 지도 및 조언", "지도 및 조언"])
         self.assertEqual([row["number"] for row in self.assistant.unimproved(1)], [2])
         self.assertTrue(ImproveView(client, 1).to_components())
         await JournalMenuButton("improve").callback(interaction)

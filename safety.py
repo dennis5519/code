@@ -180,7 +180,16 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 # 11. 건수와 추천
 - 사용자가 건을 지우라고 하면 "■ 2번 삭제"처럼 한 줄로 쓴다.
 - 입력 뒤에 "[참고]"로 시작하는 부분은 봇이 붙인 정보다. 결과에 옮겨 쓰지 않는다.
-- "[참고] 이번 주 재해유형"이 있으면 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다."""
+- "[참고] 이번 주 재해유형"이 있으면 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다.
+
+# 12. 고정 끝맺음과 전문 용어 (앞 장과 다르면 이 장을 따른다)
+- 점검내용은 반드시 "확인"으로 끝낸다. 조치결과는 반드시 "지도 및 조언"으로 끝낸다. 뒤에 "실시", 마침표, 다른 말을 붙이지 않는다. 기타점검과 초안도 같다.
+- 개선된 것을 사용자가 봤다고 한 건의 조치결과는 "개선 상태 확인 및 CHENC 관리자에게 ~ 방법에 대해 지도 및 조언"처럼 앞에 쓴다.
+- 사용자의 일상적인 말은 건설안전 현장에서 쓰는 정확한 용어로 네가 판단해서 바꿔 쓴다. 점검내용, 조치결과, 카톡 양식의 불합리사항에 똑같이 적용한다. 예: 터짐 → 파손, 안 채움 → 미체결, 안 함 → 미실시, 안 씌움 → 미설치
+- 표현만 바꾼다. 위치, 업체, 수량, 치수, 위반 사실, 실제로 한 조치는 바꾸거나 더하지 않는다. 무엇을 가리키는지 확실하지 않은 말은 그대로 두고 확인사항에서 묻는다.
+- 바꾼 표현은 모두 알린다. 모든 건 뒤, "💡 전문가 보완" 앞에 "🔧 표현 변경:" 줄을 쓰고, 다음 줄부터 한 줄에 하나씩 "- 1번: 원래 표현 → 바꾼 표현 (이유)"로 쓴다. 이유는 15자 안팎으로 쓰고 뻔하면 뺀다. 원래 표현은 사용자가 쓴 말 그대로 옮긴다. 띄어쓰기, 오타, 고정 끝맺음은 알리지 않는다. 바꾼 것이 없으면 이 칸을 쓰지 않는다.
+- 카톡 캡처가 아닌 현장 사진이면 사진에서 분명히 보이는 부적합만 골라 짧은 메모처럼 다룬다. 사진을 보고 판단한 내용은 "🔧 표현 변경:" 칸에 "- 1번: 사진 → 판단한 내용"으로 알린다. 흐리거나 가려진 것, 사진만으로 알 수 없는 업체, 위치, 수량, 조치는 단정하지 않는다.
+- 현장 사진에 위치 설명이 없으면 변환하지 말고, 사진에서 보이는 부적합을 한 줄로 알린 뒤 위치, 업체, 조치를 묻는다."""
 
 MAIN_KIND = "현장 부적합"
 OTHER_KIND = "기타점검"
@@ -271,6 +280,63 @@ def parse_entries(text: str) -> dict[int, dict | None]:
             "draft": int(bool(re.search(r"(?m)^조치결과\s*\(초안\)", block))),
         }
     return entries
+
+
+def fix_inspection(text: str) -> str:
+    """The inspection text always ends with "확인"."""
+    text = text.strip().rstrip(" .,。")
+    if not text or text.endswith("확인"):
+        return text
+    text = re.sub(r"\s*확인\s*(?:됨|함|완료|했음|하였음|되었음|했습니다|하였습니다|되었습니다|됐습니다)$", "", text)
+    return re.sub(r"위험(?:이|성이)?\s*(?:있음|존재|존재함|우려|발생)$", "위험", text) + " 확인"
+
+
+def fix_action(text: str) -> str:
+    """The action text always ends with "지도 및 조언". A confirmed improvement moves to the front."""
+    text = text.strip().rstrip(" .,。")
+    improved = re.search(r"(?:^|[\s,·]+(?:및\s+|후\s+)?)개선\s*(?:상태|완료)?\s*확인\s*(?:함|완료|했음|하였음)?$", text)
+    if improved:
+        text = text[:improved.start()].rstrip(" .,")
+    if text:
+        ending = r"(?:지도|조언)(?:\s*(?:[·ㆍ・,/]|및)?\s*(?:지도|조언))?\s*(?:을|를)?\s*(?:실시|완료|시행|진행)?\s*" \
+                 r"(?:함|했음|하였음|했습니다|하였습니다)?$"
+        body = re.sub(ending, "", text)
+        if body == text:
+            body += "" if re.search(r"(?:하도록|대해|대하여)$", text) else ","
+        text = f"{body.rstrip()} 지도 및 조언".strip()
+    if improved:
+        text = f"{IMPROVED_TEXT} 및 {text}" if text else f"{IMPROVED_TEXT} 및 지도 및 조언"
+    return text
+
+
+def fix_endings(text: str) -> str:
+    """Apply the fixed endings to the log fields of an AI answer. KakaoTalk forms stay as they are."""
+    lines, in_code = [], False
+    for line in text.split("\n"):
+        in_code ^= line.lstrip().startswith("```")
+        field = re.match(r"((점검내용|조치결과)(?:\s*\(초안\))?\s*:[ \t]*)(.*\S)", line)
+        if field and not in_code:
+            fix = fix_inspection if field.group(2) == "점검내용" else fix_action
+            line = field.group(1) + fix(field.group(3))
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def format_changes(lines: list[str]) -> str:
+    """Show each replaced expression as "before → after", grouped by entry number."""
+    result, last = ["🔧 **이렇게 바꿨습니다**"], None
+    for line in lines[1:]:
+        change = re.match(r"\s*[-*]?\s*(\d+)번\s*:\s*(.+?)\s*(?:→|->)\s*(.+?)(?:\s*\(([^()]*)\))?\s*$", line)
+        if not change:
+            if line.strip():
+                result.append(line)
+            continue
+        number, before, after, reason = change.groups()
+        if number != last:
+            result.append(f"**{number}번**")
+            last = number
+        result.append(f"* {before} → **{after}**" + (f"\n-# 　{reason}" if reason else ""))
+    return "\n".join(result) if len(result) > 1 else ""
 
 
 def same_finding(first, second) -> bool:
@@ -586,6 +652,7 @@ def split_reply(text: str) -> list[str]:
     entries: list[list[str]] = []
     forms: list[tuple[str, list[str]]] = []
     notes: list[str] = []
+    changes: list[str] = []
     tips: list[str] = []
     checks: list[str] = []
     target = notes
@@ -608,6 +675,8 @@ def split_reply(text: str) -> list[str]:
                 number = heading.group(1) if heading else ""
                 entries.append([])
                 target = entries[-1]
+            elif line.startswith("🔧"):
+                target = changes
             elif line.startswith("💡"):
                 target = tips
             elif line.startswith(("⚠", "📋")):
@@ -627,6 +696,7 @@ def split_reply(text: str) -> list[str]:
         label = f"📨 **{form_number}번 카톡 양식**" if form_number else "📨 **카톡 양식**"
         for part in split_long("\n".join(lines).strip("\n"), MAX_CHUNK - 50):
             chunks.append(f"{label}\n```\n{part}\n```")
+    chunks.extend(split_long(format_changes(changes), MAX_CHUNK))
     tip_text = re.sub(r"(?m)^💡 전문가 보완:", "💡 **전문가 보완** (일지에는 안 들어간 의견)", "\n".join(tips).strip())
     chunks.extend(split_long(tip_text, MAX_CHUNK))
     check_text = re.sub(r"(?m)^⚠ (확인사항|자동 검사|자동 확인):", r"⚠ **\1**:", "\n".join(checks).strip())
@@ -656,7 +726,7 @@ def copy_parts(content: str) -> list[str]:
 
 def review_output(text: str) -> str:
     """Enforce by code the rules that must never slip through, whatever the model wrote."""
-    text = PHONE_RE.sub("[전화번호 삭제]", text)
+    text = fix_endings(PHONE_RE.sub("[전화번호 삭제]", text))
     warnings = []
     number = "?"
     for line in text.splitlines():
@@ -770,6 +840,7 @@ class SafetyAssistant:
                 "SELECT user_id, day, content FROM safety_messages WHERE role = 'assistant' ORDER BY id"
             ).fetchall():
                 self.save_entries(row["user_id"], row["day"], row["content"])
+        self.fix_saved_endings()
 
     def export_user(self, user_id: int) -> dict:
         """Everything needed to bring this user's journal back after the host loses the database."""
@@ -851,6 +922,7 @@ class SafetyAssistant:
             )
         if own_file and data.get("model") in AI_MODELS and self.setting("safety_model") is None:
             self.set_model(data["model"])
+        self.fix_saved_endings()
         self.purge_old()
         return len({entry["day"] for entry in entries}), len(entries)
 
@@ -925,6 +997,18 @@ class SafetyAssistant:
             await message.pin()
         except discord.HTTPException as error:
             log.warning("보관 파일을 고정하지 못했습니다: %s", error)
+
+    def fix_saved_endings(self) -> None:
+        """Bring entries saved before the endings were fixed into the same form."""
+        with self.connection:
+            for row in self.connection.execute(
+                "SELECT rowid, inspection, action FROM safety_entries"
+            ).fetchall():
+                fixed = (fix_inspection(row["inspection"]), fix_action(row["action"]))
+                if fixed != (row["inspection"], row["action"]):
+                    self.connection.execute(
+                        "UPDATE safety_entries SET inspection = ?, action = ? WHERE rowid = ?", (*fixed, row["rowid"])
+                    )
 
     def lock(self, user_id: int) -> asyncio.Lock:
         return self.locks.setdefault(user_id, asyncio.Lock())
@@ -1075,6 +1159,9 @@ class SafetyAssistant:
                         (user_id, day, number),
                     )
                     continue
+                entry = {
+                    **entry, "inspection": fix_inspection(entry["inspection"]), "action": fix_action(entry["action"]),
+                }
                 self.connection.execute(
                     """
                     INSERT INTO safety_entries(
@@ -1156,7 +1243,7 @@ class SafetyAssistant:
         row = self.entry(user_id, day, number)
         if row is None or row["improved"]:
             return False
-        action = f"{row['action']}, {IMPROVED_TEXT}" if row["action"] else IMPROVED_TEXT
+        action = fix_action(f"{row['action']}, {IMPROVED_TEXT}" if row["action"] else IMPROVED_TEXT)
         with self.connection:
             self.connection.execute(
                 "UPDATE safety_entries SET improved = 1, action = ? WHERE user_id = ? AND day = ? AND number = ?",
@@ -2206,9 +2293,10 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "### 📝 메모 보내기\n"
                 "```\nP4L 7F F56 OO이엔지 대차 모서리 보양 터짐, 작업자한테 말함\n```\n"
                 "→ **일지 문구 + 카톡 양식 + 전문가 보완**\n"
+                "-# 🔧 전문 용어로 바꾼 말은 `바꾸기 전 → 바꾼 후`로 알려 드립니다.\n"
                 "-# 위치 · 업체 · 위반내용 · 조치를 적어 주세요. 여러 건은 한 줄에 한 건씩."
             ),
-            text("### 📷 카톡 양식 보내기\n글이나 캡처(최대 5장)를 보내면\n→ **일지 문구**"),
+            text("### 📷 사진 보내기 (최대 5장)\n카톡 양식 캡처 → **일지 문구**\n현장 사진 + 위치·업체 → **부적합 판단 + 일지 문구**"),
             line(),
             text(
                 "### 💬 이렇게도 말해 보세요\n"
