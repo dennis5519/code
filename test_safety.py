@@ -227,6 +227,95 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
                 await self.assistant.close()
 
 
+class ProgressTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.database = Database(Path(":memory:"))
+        self.addCleanup(self.database.close)
+        self.assistant = SafetyAssistant(self.database.connection, None)
+
+    def at(self, day, hour=10):
+        return datetime(2026, 12, day, hour, tzinfo=KST)  # 2026-12-21은 월요일
+
+    async def send(self, now, reply, text="메모"):
+        self.assistant.ask = AsyncMock(return_value=reply)
+        with patch("safety.today_kst", return_value=now), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x"}):
+            return await self.assistant.answer(make_message(text))
+
+    async def test_daily_and_weekly_counts(self):
+        chunks = await self.send(self.at(21), REPLY.replace("1/3건", "9/3건"))
+        self.assertIn("오늘 1/3건 · 이번 주 1/15건", chunks[-1])
+        self.assertNotIn("9/3건", chunks[-1])
+        # 수정은 더 세지 않고, 기타점검과 작성 불가는 세지 않는다.
+        await self.send(self.at(21), REPLY)
+        other = ENTRY.replace("1번 (현장 부적합 사항)", "2번 (기타점검)")
+        chunks = await self.send(self.at(21), f"{other}\n\n■ 3번 (현장 부적합 사항)\n일지 작성 불가: 정리정돈")
+        self.assertIn("오늘 1/3건", chunks[-1])
+        chunks = await self.send(self.at(22), REPLY)
+        self.assertIn("오늘 1/3건 · 이번 주 2/15건", chunks[-1])
+        chunks = await self.send(self.at(22), "■ 1번 삭제")
+        self.assertIn("오늘 0/3건 · 이번 주 1/15건", chunks[-1])
+        self.assertIn("오늘 0/3건 · 이번 주 0/15건", self.assistant.status_text(1, self.at(28)))
+        with patch("safety.today_kst", return_value=self.at(28)):
+            self.assistant.purge_old()
+        self.assertEqual(self.database.connection.execute("SELECT COUNT(*) FROM safety_entries").fetchone()[0], 0)
+
+    async def test_reset_clears_only_today(self):
+        await self.send(self.at(21), REPLY)
+        await self.send(self.at(22), REPLY)
+        with patch("safety.today_kst", return_value=self.at(22)):
+            await self.assistant.reset(1)
+        self.assertEqual(self.assistant.counts(1, self.at(22)), (0, 1))
+
+    async def test_recommendation_gets_week_hazards(self):
+        await self.send(self.at(21), REPLY)
+        await self.send(self.at(21), "안전난간 상태", "추천 7F")
+        self.assertIn("충돌 1건", self.assistant.ask.await_args.args[0][-1]["content"][-1]["text"])
+        await self.send(self.at(21), REPLY, "메모")
+        self.assertNotIn("참고", str(self.assistant.ask.await_args.args[0]))
+
+    async def test_alerts_are_sent_once_on_weekdays_and_can_be_turned_off(self):
+        self.assertEqual(self.assistant.due_alerts(self.at(21, 7)), [])
+        await self.send(self.at(21), REPLY)
+        self.assertEqual(self.assistant.due_alerts(self.at(26, 7)), [])
+        self.assertEqual(self.assistant.due_alerts(self.at(22, 10)), [])
+        [(user_id, text)] = self.assistant.due_alerts(self.at(22, 7))
+        self.assertEqual(user_id, 1)
+        self.assertIn("전도·충돌", text)
+        self.assertEqual(self.assistant.due_alerts(self.at(22, 8)), [])
+        self.assertIn("3건 남았", self.assistant.due_alerts(self.at(22, 15))[0][1])
+
+        three = "\n\n".join(ENTRY.replace("1번", f"{n}번") for n in (1, 2, 3))
+        await self.send(self.at(23), three)
+        self.assertEqual(self.assistant.due_alerts(self.at(23, 15)), [])
+        self.assertFalse(self.assistant.toggle_alerts(1))
+        self.assertEqual(self.assistant.due_alerts(self.at(24, 7)), [])
+        self.assertTrue(self.assistant.toggle_alerts(1))
+        self.assertEqual(len(self.assistant.due_alerts(self.at(24, 7))), 1)
+
+    async def test_morning_puts_overused_hazards_last(self):
+        three = "\n\n".join(ENTRY.replace("1번", f"{n}번") for n in (1, 2, 3))
+        await self.send(self.at(21), three)
+        items = self.assistant.morning_text(1, self.at(22, 7)).splitlines()[1:6]
+        self.assertTrue(all("(전도)" in item for item in items[:3]), items)
+        self.assertTrue(all("(충돌)" in item for item in items[3:]), items)
+
+    def test_expert_advice_is_separate_from_the_entry(self):
+        advice = "💡 전문가 보완:\n- 1번: 다른 모서리도 보양됐는지 확인해 보세요."
+        chunks = split_reply(REPLY.replace("⚠", advice + "\n\n⚠"))
+        self.assertEqual(chunks[0], ENTRY_VIEW)
+        self.assertTrue(chunks[2].startswith("💡 **전문가 보완**"))
+        self.assertTrue(chunks[3].startswith("⚠"))
+        self.assertFalse(any("다른 모서리" in part for part in copy_parts(chunks[0])))
+
+    def test_themes_use_valid_hazards(self):
+        self.assertEqual(len(safety.DAILY_THEMES), 5)
+        for _, items in safety.DAILY_THEMES:
+            self.assertGreaterEqual(len(items), 5)
+            for hazard, text in items:
+                self.assertIn(hazard, safety.HAZARD_TYPES)
+                self.assertFalse(any(word in text for word in safety.FORBIDDEN_WORDS))
+
+
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_allowed_users_dms_are_handled(self):
         with (
@@ -276,6 +365,16 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         interaction.followup.send.assert_awaited_once()
         await view.reset_day.callback(interaction)
         client.safety.reset.assert_awaited_once_with(1)
+
+    async def test_alert_loop_sends_only_to_allowed_users(self):
+        client = ShuffleBot()
+        client.safety = SimpleNamespace(due_alerts=lambda now: [(1, "아침"), (2, "아침")])
+        user = SimpleNamespace(send=AsyncMock())
+        client.get_user = lambda user_id: user
+        client.can_use_safety = lambda user_id: user_id == 1
+        await client.safety_alerts.coro(client)
+        user.send.assert_awaited_once()
+        self.assertEqual([i.label for i in user.send.await_args.kwargs["view"].children], ["알림 켜기/끄기"])
 
     def test_bot_receives_dms(self):
         client = ShuffleBot()

@@ -135,7 +135,65 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 조치결과: CHENC 관리자에게 보관함 스토퍼 4EA 미체결에 따른 전도 위험성 및 스토퍼 체결 방법에 대해 지도 및 조언
 
 점검내용: P4L 6F F/22열 PVC 용접 작업 시 말비계 발판 밟음 시 단부 10CM 이격거리 미조치로 인한 추락 위험 확인
-조치결과: 한국D 관리자에게 말비계 발판 밟음 시 단부 10CM 이격거리 미조치에 따른 추락 위험성 및 이격거리 확보 방법에 대해 지도 및 조언"""
+조치결과: 한국D 관리자에게 말비계 발판 밟음 시 단부 10CM 이격거리 미조치에 따른 추락 위험성 및 이격거리 확보 방법에 대해 지도 및 조언
+
+# 10. 전문가 보완
+- 새 건을 변환하면 건설안전 전문가의 눈으로 보완 의견을 따로 쓴다. 모든 건 뒤, "⚠ 확인사항" 앞에 "💡 전문가 보완:" 줄을 쓰고 다음 줄부터 "- 1번: 내용"으로 쓴다. 6장의 "설명 없이"는 이 칸에는 적용하지 않는다.
+- 건마다 1~2줄, 한 줄 60자 안팎. 그 건에 실제로 도움이 되는 것만 고른다: 더 정확한 용어나 재해유형, 놓치기 쉬운 추가 위험, 더 확실한 개선방법, 현장에서 같이 확인하거나 사진으로 남길 것.
+- 보완 의견은 사용자가 본 사실이 아니다. 점검내용, 조치결과, 카톡 양식에 넣지 않는다. "~인지 확인해 보세요"처럼 제안으로 쓰고, 봤거나 조치했다고 단정하지 않는다.
+- 사용자가 "1번 보완 반영해줘"라고 하면 표현과 개선방법만 반영한다. 새로운 위반 사실, 수량, 실제로 한 조치는 사용자가 직접 확인했다고 말한 것만 쓴다.
+- 법 조항 번호와 기준 수치는 사용자가 알려준 것만 쓴다. 근거가 필요하면 "산업안전보건기준에 관한 규칙 확인 필요"라고만 쓴다.
+- 보완할 것이 없으면 이 칸을 쓰지 않는다. 억지로 채우지 않는다.
+
+# 11. 건수와 추천
+- 사용자가 건을 지우라고 하면 "■ 2번 삭제"처럼 한 줄로 쓴다.
+- 입력 끝에 "[참고] 이번 주 재해유형"이 있으면 봇이 붙인 집계다. 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다."""
+
+DAILY_GOAL = 3
+WEEKLY_GOAL = 15
+# 하루 3건에서 빠지는 공도구, 비계와 하루 1건만 되는 보호구는 넣지 않는다.
+DAILY_THEMES = (
+    ("추락", (
+        ("추락", "개구부 덮개가 고정돼 있고 추락주의 표시가 있는지"),
+        ("추락", "단부 안전난간이 빠지거나 흔들리지 않는지"),
+        ("추락", "말비계 작업 위치가 단부에서 충분히 떨어져 있는지"),
+        ("추락", "이동식 사다리에 전도방지 장치가 있는지"),
+        ("추락", "고소작업대 난간과 출입문이 닫혀 있는지"),
+        ("전도", "통로 바닥에 단차나 걸릴 것이 없는지"),
+    )),
+    ("전도·충돌", (
+        ("전도", "보관함과 대차의 스토퍼가 체결돼 있는지"),
+        ("충돌", "돌출된 모서리에 보양재가 붙어 있는지"),
+        ("전도", "세워 둔 판넬과 자재가 묶여 있는지"),
+        ("충돌", "장비 이동 구간에 신호수와 통제선이 있는지"),
+        ("전도", "가스용기가 세워진 채로 고정돼 있는지"),
+        ("충돌", "머리 높이의 배관과 브라켓에 보양과 표시가 있는지"),
+    )),
+    ("낙하·깔림", (
+        ("낙하", "인양 구간 아래에 출입 통제가 돼 있는지"),
+        ("낙하", "단부 근처에 떨어질 만한 자재가 없는지"),
+        ("깔림", "중량물에 무게와 취급 표지가 붙어 있는지"),
+        ("붕괴", "적재한 자재가 너무 높거나 기울지 않았는지"),
+        ("낙하", "슬링벨트와 샤클이 손상되지 않았는지"),
+        ("깔림", "중량물 받침목과 고임목이 제대로 놓였는지"),
+    )),
+    ("화재·감전", (
+        ("화재", "화기 작업 장소 가까이에 소화기가 있는지"),
+        ("화재", "용접 불티 비산방지포가 빈틈없이 깔렸는지"),
+        ("감전", "전선 피복이 벗겨지거나 물에 닿지 않는지"),
+        ("감전", "분전반 문이 닫혀 있고 접지가 돼 있는지"),
+        ("폭발", "가스 호스와 역화방지기 연결 상태가 괜찮은지"),
+        ("화재", "화기 작업 주변에 인화성 물질이 없는지"),
+    )),
+    ("끼임·베임·화학물질", (
+        ("끼임", "회전체와 구동부에 방호덮개가 있는지"),
+        ("베임", "덕트와 판넬의 날카로운 단면이 보양돼 있는지"),
+        ("찔림", "돌출된 볼트와 철선 끝에 보호캡이 있는지"),
+        ("화학물질 누출", "화학물질 용기에 이름과 경고표지가 있는지"),
+        ("산소결핍", "밀폐공간 입구에 출입금지와 측정 표시가 있는지"),
+        ("이상온도 접촉", "뜨거운 배관에 단열이나 접촉주의 표시가 있는지"),
+    )),
+)
 
 
 class SafetyError(Exception):
@@ -144,6 +202,32 @@ class SafetyError(Exception):
 
 def today_kst() -> datetime:
     return datetime.now(KST)
+
+
+def week_start(now: datetime) -> str:
+    return (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
+
+
+def parse_entries(text: str) -> dict[int, str | None]:
+    """Map each numbered entry to its hazard type, or None when it does not count."""
+    entries: dict[int, str | None] = {}
+    for block in re.split(r"(?m)^(?=■)", text):
+        heading = re.match(r"■\s*(\d+)번(.*)", block)
+        if not heading:
+            continue
+        hazard = re.search(r"(?m)^재해유형\s*:\s*(.+?)\s*$", block)
+        counts = (
+            "현장 부적합" in heading.group(2) and hazard and "일지 작성 불가" not in block
+            and re.search(r"(?m)^점검내용\s*:\s*\S", block)
+        )
+        entries[int(heading.group(1))] = hazard.group(1) if counts else None
+    return entries
+
+
+def replace_count(text: str, status: str) -> str:
+    """Show the count kept by code instead of the one the model wrote."""
+    lines = [line for line in text.splitlines() if not line.startswith("📋")]
+    return "\n".join(lines).rstrip() + f"\n📋 {status}"
 
 
 def split_long(body: str, limit: int) -> list[str]:
@@ -175,10 +259,11 @@ def format_entry(lines: list[str]) -> str:
 
 
 def split_reply(text: str) -> list[str]:
-    """Lay out a reply for a phone: all log entries together, then each form, then the questions."""
+    """Lay out a reply for a phone: all log entries together, then each form, advice and questions."""
     entries: list[list[str]] = []
     forms: list[tuple[str, list[str]]] = []
     notes: list[str] = []
+    tips: list[str] = []
     checks: list[str] = []
     target = notes
     before_code = notes
@@ -200,6 +285,8 @@ def split_reply(text: str) -> list[str]:
                 number = heading.group(1) if heading else ""
                 entries.append([])
                 target = entries[-1]
+            elif line.startswith("💡"):
+                target = tips
             elif line.startswith(("⚠", "📋")):
                 target = checks
         target.append(line)
@@ -217,6 +304,8 @@ def split_reply(text: str) -> list[str]:
         label = f"📨 **{form_number}번 카톡 양식**" if form_number else "📨 **카톡 양식**"
         for part in split_long("\n".join(lines).strip("\n"), MAX_CHUNK - 50):
             chunks.append(f"{label}\n```\n{part}\n```")
+    tip_text = re.sub(r"(?m)^💡 전문가 보완:", "💡 **전문가 보완** (일지에는 안 들어간 의견)", "\n".join(tips).strip())
+    chunks.extend(split_long(tip_text, MAX_CHUNK))
     check_text = re.sub(r"(?m)^⚠ (확인사항|자동 검사):", r"⚠ **\1**:", "\n".join(checks).strip())
     chunks.extend(split_long(check_text, MAX_CHUNK))
     return chunks
@@ -304,6 +393,19 @@ class SafetyAssistant:
                 day TEXT NOT NULL,
                 requests INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS safety_entries (
+                user_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                hazard TEXT NOT NULL,
+                PRIMARY KEY (user_id, day, number)
+            );
+            CREATE TABLE IF NOT EXISTS safety_alerts (
+                user_id INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_morning TEXT,
+                last_afternoon TEXT
+            );
             """
         )
         connection.commit()
@@ -328,12 +430,102 @@ class SafetyAssistant:
             )
 
     def purge_old(self) -> None:
-        self.history(0, today_kst().strftime("%Y-%m-%d"))
+        now = today_kst()
+        self.history(0, now.strftime("%Y-%m-%d"))
+        with self.connection:
+            self.connection.execute("DELETE FROM safety_entries WHERE day < ?", (week_start(now),))
+
+    def save_entries(self, user_id: int, day: str, answer: str) -> None:
+        with self.connection:
+            for number, hazard in parse_entries(answer).items():
+                if hazard is None:
+                    self.connection.execute(
+                        "DELETE FROM safety_entries WHERE user_id = ? AND day = ? AND number = ?",
+                        (user_id, day, number),
+                    )
+                else:
+                    self.connection.execute(
+                        "INSERT OR REPLACE INTO safety_entries(user_id, day, number, hazard) VALUES(?, ?, ?, ?)",
+                        (user_id, day, number, hazard),
+                    )
+
+    def counts(self, user_id: int, now: datetime) -> tuple[int, int]:
+        row = self.connection.execute(
+            "SELECT COALESCE(SUM(day = ?), 0) AS today, COUNT(*) AS week "
+            "FROM safety_entries WHERE user_id = ? AND day >= ?",
+            (now.strftime("%Y-%m-%d"), user_id, week_start(now)),
+        ).fetchone()
+        return row["today"], row["week"]
+
+    def status_text(self, user_id: int, now: datetime) -> str:
+        today, week = self.counts(user_id, now)
+        return f"현장 부적합 오늘 {today}/{DAILY_GOAL}건 · 이번 주 {week}/{WEEKLY_GOAL}건"
+
+    def week_hazards(self, user_id: int, now: datetime) -> dict[str, int]:
+        rows = self.connection.execute(
+            "SELECT hazard, COUNT(*) AS total FROM safety_entries WHERE user_id = ? AND day >= ? "
+            "GROUP BY hazard ORDER BY total DESC, hazard",
+            (user_id, week_start(now)),
+        ).fetchall()
+        return {row["hazard"]: row["total"] for row in rows}
+
+    def toggle_alerts(self, user_id: int) -> bool:
+        row = self.connection.execute("SELECT enabled FROM safety_alerts WHERE user_id = ?", (user_id,)).fetchone()
+        enabled = not (row and row["enabled"])
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO safety_alerts(user_id, enabled) VALUES(?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET enabled = excluded.enabled",
+                (user_id, int(enabled)),
+            )
+        return enabled
+
+    def due_alerts(self, now: datetime) -> list[tuple[int, str]]:
+        """Return today's alerts not sent yet, and mark them so a failure never repeats them."""
+        if now.weekday() > 4:
+            return []
+        # 재시작으로 시각을 놓쳐도 두 시간 안에는 보낸다.
+        column = {7: "last_morning", 8: "last_morning", 15: "last_afternoon", 16: "last_afternoon"}.get(now.hour)
+        if column is None:
+            return []
+        day = now.strftime("%Y-%m-%d")
+        with self.connection:
+            rows = self.connection.execute(
+                f"SELECT user_id FROM safety_alerts WHERE enabled = 1 AND COALESCE({column}, '') != ?", (day,)
+            ).fetchall()
+            self.connection.execute(f"UPDATE safety_alerts SET {column} = ? WHERE enabled = 1", (day,))
+        alerts = []
+        for row in rows:
+            user_id = row["user_id"]
+            if column == "last_morning":
+                alerts.append((user_id, self.morning_text(user_id, now)))
+            elif (left := DAILY_GOAL - self.counts(user_id, now)[0]) > 0:
+                alerts.append((user_id, (
+                    f"⏰ **오늘 {left}건 남았습니다**\n{self.status_text(user_id, now)}\n"
+                    "찾기 어려우면 `추천 + 위치나 작업`을 보내 주세요."
+                )))
+        return alerts
+
+    def morning_text(self, user_id: int, now: datetime) -> str:
+        theme, items = DAILY_THEMES[now.weekday()]
+        start = now.isocalendar().week % len(items)
+        used = self.week_hazards(user_id, now)
+        # 이번 주에 3건 이상 쓴 유형은 뒤로 미룬다. 주마다 시작 항목도 바꾼다.
+        ordered = sorted([*items[start:], *items[:start]], key=lambda item: used.get(item[0], 0) >= DAILY_GOAL)
+        lines = "\n".join(f"{index}. {text} ({hazard})" for index, (hazard, text) in enumerate(ordered[:5], 1))
+        return (
+            f"☀️ **오늘의 점검 주제: {theme}**\n{lines}\n\n{self.status_text(user_id, now)}\n"
+            "-# 직접 본 것만 메모로 보내 주세요."
+        )
 
     async def reset(self, user_id: int) -> None:
         async with self.lock(user_id):
             with self.connection:
                 self.connection.execute("DELETE FROM safety_messages WHERE user_id = ?", (user_id,))
+                self.connection.execute(
+                    "DELETE FROM safety_entries WHERE user_id = ? AND day = ?",
+                    (user_id, today_kst().strftime("%Y-%m-%d")),
+                )
 
     def use_quota(self, user_id: int, day: str) -> None:
         row = self.connection.execute("SELECT * FROM safety_usage WHERE user_id = ?", (user_id,)).fetchone()
@@ -414,9 +606,15 @@ class SafetyAssistant:
             self.use_quota(user_id, day)
             history = self.history(user_id, day)
             history.append({"role": "user", "content": [*images, {"type": "text", "text": text}]})
+            if "추천" in text and (used := self.week_hazards(user_id, now)):
+                summary = ", ".join(f"{hazard} {total}건" for hazard, total in used.items())
+                history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
             answer = review_output(await self.ask(history, now))
             self.save_turn(user_id, day, text, answer)
-            return split_reply(answer)
+            self.save_entries(user_id, day, answer)
+            with self.connection:
+                self.connection.execute("INSERT OR IGNORE INTO safety_alerts(user_id) VALUES(?)", (user_id,))
+            return split_reply(replace_count(answer, self.status_text(user_id, now)))
 
     async def ask(self, messages: list[dict], now: datetime) -> str:
         try:
@@ -479,13 +677,15 @@ class SafetyAssistant:
 class SafetyReplyView(discord.ui.View):
     """Persistent buttons. A copy button is added only to log entries and KakaoTalk forms."""
 
-    def __init__(self, bot, copy: bool = True, reset: bool = True):
+    def __init__(self, bot, copy: bool = True, reset: bool = True, alerts: bool = True):
         super().__init__(timeout=None)
         self.bot = bot
         if not copy:
             self.remove_item(self.copy_plain)
         if not reset:
             self.remove_item(self.reset_day)
+        if not alerts:
+            self.remove_item(self.toggle_alerts)
 
     @discord.ui.button(label="복사용으로 받기", emoji="📋", custom_id="safety:v1:copy")
     async def copy_plain(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -499,7 +699,16 @@ class SafetyReplyView(discord.ui.View):
     async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.bot.safety.reset(interaction.user.id)
-        await interaction.followup.send("오늘 기록을 지웠습니다. 다음 건은 1번부터 시작합니다.", ephemeral=True)
+        await interaction.followup.send("오늘 기록과 오늘 건수를 지웠습니다. 다음 건은 1번부터 시작합니다.", ephemeral=True)
+
+    @discord.ui.button(label="알림 켜기/끄기", emoji="🔔", custom_id="safety:v1:alerts")
+    async def toggle_alerts(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self.bot.safety.toggle_alerts(interaction.user.id):
+            text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수를 DM으로 보냅니다."
+        else:
+            text = "🔕 알림을 껐습니다."
+        await interaction.followup.send(text, ephemeral=True)
 
 
 GUIDE = (
@@ -509,8 +718,10 @@ GUIDE = (
     "  → 일지 문구 + 카톡 양식. 여러 건은 한 줄에 한 건씩.\n  복사할 때는 **복사용으로 받기**를 누르면 기호 없이 건별로 옵니다.\n"
     "- **카톡 양식 글이나 캡처** → 일지 문구\n"
     "- **추천 + 위치나 작업**: `추천 고소작업대` → 점검 항목 5개\n"
-    "- **수정**: `1번 위치 8F로 바꿔줘` → 바뀐 건만 다시\n\n"
-    "번호와 건수는 하루 동안 이어지고, 기록은 다음 날 자동으로 지워집니다.\n"
+    "- **수정**: `1번 위치 8F로 바꿔줘` → 바뀐 건만 다시\n"
+    "- **보완 반영**: `1번 보완 반영해줘` → 💡 전문가 의견을 문구에 반영\n\n"
+    "평일 07시에 점검 주제, 15시에 남은 건수를 알려 줍니다. 처음 메모를 보내면 켜집니다.\n"
+    "번호와 건수는 하루 동안 이어지고, 글은 다음 날 자동으로 지워집니다. 주간 집계용으로 번호와 재해유형만 그 주까지 남습니다.\n"
     "보낸 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정에 맞게 사용하고, "
     "일지에 넣기 전에 내용을 꼭 확인해 주세요."
 )

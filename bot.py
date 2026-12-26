@@ -990,11 +990,13 @@ class ShuffleBot(commands.Bot):
         self.poll.start()
         self.resolve_links.start()
         self.refresh_panel.start()
+        self.safety_alerts.start()
 
     async def close(self):
         self.poll.cancel()
         self.resolve_links.cancel()
         self.refresh_panel.cancel()
+        self.safety_alerts.cancel()
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)
@@ -1464,6 +1466,25 @@ class ShuffleBot(commands.Bot):
         guild = self.drop_guild()
         return user_id in ADMIN_IDS | SAFETY_USER_IDS or bool(guild and guild.owner_id == user_id)
 
+    @tasks.loop(minutes=1)
+    async def safety_alerts(self):
+        """Send the weekday morning theme and the afternoon reminder."""
+        try:
+            for user_id, text in self.safety.due_alerts(datetime.now(KST)):
+                if not self.can_use_safety(user_id):
+                    continue
+                try:
+                    user = self.get_user(user_id) or await self.fetch_user(user_id)
+                    await user.send(text, view=SafetyReplyView(self, copy=False, reset=False))
+                except discord.HTTPException as error:
+                    log.warning("안전 도우미 알림 전송 실패: %s", error)
+        except Exception:
+            log.exception("안전 도우미 알림 처리 실패")
+
+    @safety_alerts.before_loop
+    async def before_safety_alerts(self):
+        await self.wait_until_ready()
+
     async def handle_safety_dm(self, message: discord.Message) -> None:
         try:
             async with message.channel.typing():
@@ -1477,7 +1498,7 @@ class ShuffleBot(commands.Bot):
             return
         for index, chunk in enumerate(chunks, start=1):
             copy, last = is_copyable(chunk), index == len(chunks)
-            view = SafetyReplyView(self, copy=copy, reset=last) if copy or last else None
+            view = SafetyReplyView(self, copy=copy, reset=last, alerts=False) if copy or last else None
             await message.channel.send(
                 chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
             )
