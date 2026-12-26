@@ -115,7 +115,7 @@ class FixedEndingTests(unittest.TestCase):
         answer = (
             "■ 1번 (현장 부적합 사항) 대차\n점검내용: 7F 충돌 위험 확인됨\n재해유형: 충돌\n협력사명: CHENC\n"
             "조치결과(초안): 관리자에게 보양하도록 지도·조언 실시\n\n```\n조치결과: 그대로\n```\n\n"
-            "🔧 표현 변경:\n- 1번: 보양 터짐 → 보양재 파손 (현장 표준 용어)\n- 1번: 안 채움 -> 미체결\n- 2번: 사진 → 개구부 덮개 미설치\n\n"
+            "🔧 표현 변경:\n- 1번: 보양 터짐 → 보양재 파손 (현장 표준 용어)\n- 1번: 안 채움 -> 미체결\n- 2번: 덮개 없음 → 개구부 덮개 미설치\n\n"
             "💡 전문가 보완:\n- 1번: 다른 모서리도 확인해 보세요.\n📋 현장 부적합 1/3건"
         )
         chunks = split_reply(review_output(answer))
@@ -124,7 +124,7 @@ class FixedEndingTests(unittest.TestCase):
         self.assertIn("조치결과: 그대로", chunks[1])
         self.assertEqual(chunks[2], (
             "🔧 **이렇게 바꿨습니다**\n**1번**\n* 보양 터짐 → **보양재 파손**\n-# 　현장 표준 용어\n"
-            "* 안 채움 → **미체결**\n**2번**\n* 사진 → **개구부 덮개 미설치**"
+            "* 안 채움 → **미체결**\n**2번**\n* 덮개 없음 → **개구부 덮개 미설치**"
         ))
         self.assertTrue(chunks[3].startswith("💡"))
         self.assertFalse(safety.is_copyable(chunks[2]))
