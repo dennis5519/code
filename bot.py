@@ -18,8 +18,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
-    JournalButton, JournalDayView, JournalView, SafetyAssistant, SafetyError, SafetyGuideView,
-    SafetyReplyView, is_copyable, open_journal, requested_journal,
+    JournalButton, JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError,
+    SafetyGuideView, SafetyReplyView, SearchView, is_copyable, open_journal, requested_journal, search_words,
 )
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
@@ -978,7 +978,7 @@ class ShuffleBot(commands.Bot):
             for worker_id in range(3)
         ]
         self.add_view(CodeView(self))
-        self.add_dynamic_items(CopyCodeButton, EnterCodeButton, DismissLinkButton, JournalButton)
+        self.add_dynamic_items(CopyCodeButton, EnterCodeButton, DismissLinkButton, JournalButton, JournalMenuButton)
         self.add_view(
             CodePanelView(
                 self,
@@ -987,7 +987,7 @@ class ShuffleBot(commands.Bot):
         )
         self.add_view(CodeDMView(self, {"id": 0, "code": "TEST2026"}))
         self.add_view(SafetyReplyView(self))
-        self.add_view(JournalView(self))
+        self.add_view(JournalRestoreView(self))
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
@@ -1472,16 +1472,26 @@ class ShuffleBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def safety_alerts(self):
-        """Send the weekday morning theme and the afternoon reminder."""
+        """Send the weekday theme, the afternoon reminder and the Friday backup."""
         try:
             for user_id, text in self.safety.due_alerts(datetime.now(KST)):
                 if not self.can_use_safety(user_id):
                     continue
                 try:
                     user = self.get_user(user_id) or await self.fetch_user(user_id)
-                    await user.send(text, view=SafetyReplyView(self, copy=False, reset=False))
+                    await user.send(text, view=SafetyReplyView(self, copy=False, reset=False, fill=False))
                 except discord.HTTPException as error:
                     log.warning("안전 도우미 알림 전송 실패: %s", error)
+            now = datetime.now(KST)
+            for user_id in self.safety.due_backups(now):
+                file = self.safety.workbook(user_id, now) if self.can_use_safety(user_id) else None
+                if file is None:
+                    continue
+                try:
+                    user = self.get_user(user_id) or await self.fetch_user(user_id)
+                    await user.send("📊 **이번 주 업무일지 백업**입니다. 파일을 휴대폰이나 PC에 저장해 두세요.", file=file)
+                except discord.HTTPException as error:
+                    log.warning("업무일지 백업 전송 실패: %s", error)
         except Exception:
             log.exception("안전 도우미 알림 처리 실패")
 
@@ -1496,6 +1506,10 @@ class ShuffleBot(commands.Bot):
             view = JournalDayView(self, user_id, day) if day else JournalView(self, user_id)
             await message.channel.send(view=view)
             return
+        words = None if message.attachments else search_words(message.content)
+        if words:
+            await message.channel.send(view=SearchView(self, message.author.id, words))
+            return
         try:
             async with message.channel.typing():
                 chunks = await self.safety.answer(message)
@@ -1508,7 +1522,9 @@ class ShuffleBot(commands.Bot):
             return
         for index, chunk in enumerate(chunks, start=1):
             copy, last = is_copyable(chunk), index == len(chunks)
-            view = SafetyReplyView(self, copy=copy, reset=last, alerts=False, journal=last) if copy or last else None
+            view = SafetyReplyView(
+                self, copy=copy, reset=last, alerts=False, journal=last, fill="```" in chunk
+            ) if copy or last else None
             await message.channel.send(
                 chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
             )

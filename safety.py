@@ -1,6 +1,7 @@
 """건설현장 안전감시단 도우미: DM으로 받은 메모/캡처를 카톡 양식과 일지 문구로 바꾼다."""
 import asyncio
 import base64
+import io
 import logging
 import os
 import re
@@ -148,11 +149,15 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 
 # 11. 건수와 추천
 - 사용자가 건을 지우라고 하면 "■ 2번 삭제"처럼 한 줄로 쓴다.
-- 입력 끝에 "[참고] 이번 주 재해유형"이 있으면 봇이 붙인 집계다. 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다."""
+- 입력 뒤에 "[참고]"로 시작하는 부분은 봇이 붙인 정보다. 결과에 옮겨 쓰지 않는다.
+- "[참고] 이번 주 재해유형"이 있으면 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다."""
 
 MAIN_KIND = "현장 부적합"
 OTHER_KIND = "기타점검"
 JOURNAL_DAYS = 90
+PROTECTIVE_GEAR_RE = re.compile(r"보호구|안전모|안전화|안전벨트|안전고리|안전대(?!\s*(?:부착|걸이))|보안경|보안면|방진마스크|귀마개|용접면")
+IMPROVED_RE = re.compile(r"개선\s*(?:상태|완료)?\s*확인")
+IMPROVED_TEXT = "개선 상태 확인"
 DAILY_GOAL = 3
 WEEKLY_GOAL = 15
 # 하루 3건에서 빠지는 공도구, 비계와 하루 1건만 되는 보호구는 넣지 않는다.
@@ -232,6 +237,7 @@ def parse_entries(text: str) -> dict[int, dict | None]:
             "inspection": fields["점검내용"],
             "contractor": fields.get("협력사명", ""),
             "action": fields.get("조치결과", ""),
+            "improved": int(bool(IMPROVED_RE.search(fields.get("조치결과", "")))),
             "draft": int(bool(re.search(r"(?m)^조치결과\s*\(초안\)", block))),
         }
     return entries
@@ -275,6 +281,132 @@ def requested_journal(text: str, now: datetime) -> str | None:
     return value.isoformat()
 
 
+def split_date(text: str, now: datetime) -> tuple[date | None, str]:
+    """Take a leading date such as "어제" or "12/22" off a memo. Return None for today."""
+    prefix, body = re.fullmatch(r"(\[캡처 \d+장\]\n)?(.*)", text, re.DOTALL).groups()
+    match = re.match(r"(?:(오늘|어제|그제|그저께)|(\d{1,2})(?:/|월\s*)(\d{1,2})일?)(?:\s*[:,]\s*|\s+|$)", body)
+    if not match:
+        return None, text
+    relative, month, day_number = match.groups()
+    if relative:
+        value = now.date() - timedelta(days={"오늘": 0, "어제": 1}.get(relative, 2))
+    else:
+        try:
+            value = date(now.year, int(month), int(day_number))
+        except ValueError:
+            return None, text  # 날짜가 아니라 위치 표기일 수 있다.
+        if value > now.date():
+            value = value.replace(year=value.year - 1)
+        if (now.date() - value).days > JOURNAL_DAYS:
+            raise SafetyError(f"업무일지는 최근 {JOURNAL_DAYS}일까지만 저장합니다. 날짜를 확인해 주세요.")
+    rest = body[match.end():].strip()
+    if not rest and not prefix:
+        raise SafetyError("날짜 뒤에 메모를 적어 주세요. 그날 일지를 보려면 `12/22 일지`처럼 보내면 됩니다.")
+    return (None if value == now.date() else value), f"{prefix or ''}{rest}".strip()
+
+
+def search_words(text: str) -> list[str] | None:
+    match = re.fullmatch(r"(?:일지\s*)?검색\s+(\S.*)", text.strip())
+    return match.group(1).split() if match else None
+
+
+# ---- 카톡 양식 ----
+FORM_FIELDS = {
+    "number": ("카톡 번호", r"(?m)^(\[부적합 현황공유\][ \t]*\d{4}-안전)[ \t]*(.*)$", "{} {}"),
+    "violation": ("위반항목", r"(?ms)^(9\. 위반항목[^\n]*)\n?(.*)\Z", "{}\n{}"),
+    "samsung": ("삼성물산 담당자", r"(?m)^(- 삼성물산[ \t]*:)[ \t]*(.*)$", "{} {}"),
+    "violator": ("위반자", r"(?m)^(- 위반자[ \t]*:)[ \t]*(.*)$", "{} {}"),
+    "checker": ("확인자", r"(?m)^(- 확인자[ \t]*:)[ \t]*(.*)$", "{} {}"),
+    "leader": ("팀리더", r"(?m)^(\d+\. 팀리더[ \t]*:)[ \t]*(.*)$", "{} {}"),
+}
+
+
+def missing_fields(form: str) -> list[str]:
+    missing = []
+    for key, (_, pattern, _) in FORM_FIELDS.items():
+        match = re.search(pattern, form)
+        if match and re.sub(r"\[(?:확인 필요|번호)\]|[-\s]", "", match.group(2)) == "":
+            missing.append(key)
+    return missing
+
+
+def fill_form(form: str, values: dict[str, str]) -> str:
+    for key, value in values.items():
+        value = PHONE_RE.sub("", value.replace("`", "'")).strip()
+        if not value:
+            continue
+        if key == "violation":
+            value = "\n".join(f"- {line.strip(' -')}" for line in value.splitlines() if line.strip(" -"))
+        else:
+            value = " ".join(value.split())
+        _, pattern, layout = FORM_FIELDS[key]
+        form = re.sub(pattern, lambda match: layout.format(match.group(1), value), form, count=1)
+    return form
+
+
+def names_in(text: str) -> set[str]:
+    """People named in the contact lines of a KakaoTalk form."""
+    names = set()
+    for value in re.findall(r"(?m)^\s*(?:-\s*(?:삼성물산|위반자|확인자)|(?:\d+\.\s*)?팀리더)\s*:[ \t]*(.*)$", text):
+        value = re.sub(r"\[[^\]]*\]", " ", value)
+        for word in re.findall(r"[가-힣]+", value):
+            word = re.sub(r"(?:반장|소장|팀장|부장|차장|과장|대리|사원|기사|주임|프로|책임|선임|수석|직장|님)+$", "", word)
+            if 2 <= len(word) <= 4 and not re.search(r"작업자|관리자|담당|확인|필요|없음|해당|미정|모름|안전", word):
+                names.add(word)
+    return names
+
+
+def entry_warnings(number: int, entry: dict, names: set[str] = frozenset()) -> list[str]:
+    text = f"{entry['title']} {entry['inspection']} {entry['action']}"
+    warnings = [f"{number}번 일지에 사람 이름으로 보이는 '{name}'이(가) 있습니다." for name in sorted(names) if name in text]
+    found = [word for word in FORBIDDEN_WORDS if word.lower() in text.lower()]
+    if found:
+        warnings.append(f"{number}번 일지에 금지어가 있습니다: {', '.join(found)}")
+    return warnings
+
+
+def entry_block(row) -> str:
+    """The entry in the format the model writes, used as context."""
+    return f"■ {row['number']}번 ({row['kind']}) {row['title']}\n{entry_text(row)}"
+
+
+def build_workbook(rows: list, now: datetime) -> bytes:
+    """Excel file with this week and everything still stored."""
+    from openpyxl import Workbook  # 파일을 만들 때만 불러온다.
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    columns = (("날짜", 12), ("요일", 6), ("번호", 6), ("구분", 12), ("제목", 20), ("점검내용", 60),
+               ("재해유형", 14), ("협력사명", 16), ("조치결과", 60), ("개선 확인", 11), ("비고", 16))
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for title, start in (("이번 주", week_start(now)), ("전체", "")):
+        sheet = workbook.create_sheet(title)
+        sheet.append([name for name, _ in columns])
+        for row in rows:
+            if row["day"] < start or row["duplicate_of"] is not None:
+                continue
+            sheet.append([
+                row["day"], "월화수목금토일"[date.fromisoformat(row["day"]).weekday()], row["number"], row["kind"],
+                row["title"], row["inspection"], row["hazard"], row["contractor"], row["action"],
+                "O" if row["improved"] else "", "조치 초안" if row["draft"] else "",
+            ])
+        for index, (_, width) in enumerate(columns):
+            sheet.column_dimensions["ABCDEFGHIJK"[index]].width = width
+        for cells in sheet.iter_rows():
+            for cell in cells:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"  # "="로 시작하는 글이 수식이 되지 않게 한다.
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+            cell.fill = PatternFill("solid", fgColor="FFD966")
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
 def entry_text(row) -> str:
     """Plain log text of a saved entry, ready to paste."""
     if not row["inspection"]:
@@ -301,7 +433,7 @@ def replace_count(text: str, status: str, notes: list[str]) -> str:
     """Show the count kept by code instead of the one the model wrote."""
     lines = [line for line in text.splitlines() if not line.startswith("📋")]
     if notes:
-        lines += ["", "⚠ 중복 확인:", *(f"- {note}" for note in notes)]
+        lines += ["", "⚠ 자동 확인:", *(f"- {note}" for note in notes)]
     return "\n".join(lines).rstrip() + f"\n📋 {status}"
 
 
@@ -381,7 +513,7 @@ def split_reply(text: str) -> list[str]:
             chunks.append(f"{label}\n```\n{part}\n```")
     tip_text = re.sub(r"(?m)^💡 전문가 보완:", "💡 **전문가 보완** (일지에는 안 들어간 의견)", "\n".join(tips).strip())
     chunks.extend(split_long(tip_text, MAX_CHUNK))
-    check_text = re.sub(r"(?m)^⚠ (확인사항|자동 검사|중복 확인):", r"⚠ **\1**:", "\n".join(checks).strip())
+    check_text = re.sub(r"(?m)^⚠ (확인사항|자동 검사|자동 확인):", r"⚠ **\1**:", "\n".join(checks).strip())
     chunks.extend(split_long(check_text, MAX_CHUNK))
     return chunks
 
@@ -483,6 +615,9 @@ class SafetyAssistant:
             );
             """
         )
+        alert_columns = {row["name"] for row in connection.execute("PRAGMA table_info(safety_alerts)")}
+        if "last_backup" not in alert_columns:
+            connection.execute("ALTER TABLE safety_alerts ADD COLUMN last_backup TEXT")
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(safety_entries)")}
         for name, definition in (
             ("kind", f"TEXT NOT NULL DEFAULT '{MAIN_KIND}'"),
@@ -492,6 +627,7 @@ class SafetyAssistant:
             ("action", "TEXT NOT NULL DEFAULT ''"),
             ("draft", "INTEGER NOT NULL DEFAULT 0"),
             ("duplicate_of", "INTEGER"),
+            ("improved", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 connection.execute(f"ALTER TABLE safety_entries ADD COLUMN {name} {definition}")
@@ -530,8 +666,10 @@ class SafetyAssistant:
             self.connection.execute("DELETE FROM safety_entries WHERE day < ?", (oldest,))
 
     def save_entries(self, user_id: int, day: str, answer: str) -> list[str]:
-        """Save the log entries of an answer and return notes about repeated findings."""
-        entries = parse_entries(answer)
+        """Save the log entries of an answer and return notes about them."""
+        return self.store_entries(user_id, day, parse_entries(answer))
+
+    def store_entries(self, user_id: int, day: str, entries: dict[int, dict | None]) -> list[str]:
         with self.connection:
             for number, entry in entries.items():
                 if entry is None:
@@ -543,11 +681,15 @@ class SafetyAssistant:
                 self.connection.execute(
                     """
                     INSERT INTO safety_entries(
-                        user_id, day, number, kind, title, hazard, inspection, contractor, action, draft
-                    ) VALUES(:user_id, :day, :number, :kind, :title, :hazard, :inspection, :contractor, :action, :draft)
+                        user_id, day, number, kind, title, hazard, inspection, contractor, action, draft, improved
+                    ) VALUES(
+                        :user_id, :day, :number, :kind, :title, :hazard, :inspection, :contractor, :action,
+                        :draft, :improved
+                    )
                     ON CONFLICT(user_id, day, number) DO UPDATE SET
                         kind = excluded.kind, hazard = excluded.hazard, inspection = excluded.inspection,
                         contractor = excluded.contractor, action = excluded.action, draft = excluded.draft,
+                        improved = excluded.improved,
                         title = CASE WHEN excluded.title = '' THEN title ELSE excluded.title END
                     """,
                     {**entry, "user_id": user_id, "day": day, "number": number},
@@ -578,7 +720,80 @@ class SafetyAssistant:
             old = next((old for old in earlier if row["number"] in entries and same_finding(old, row)), None)
             if old:
                 notes.append(f"{row['number']}번은 {day_label(old['day'])} {old['number']}번과 내용이 같습니다.")
+        gear = [
+            row["number"] for row in kept
+            if row["kind"] == MAIN_KIND and PROTECTIVE_GEAR_RE.search(f"{row['title']} {row['inspection']}")
+        ]
+        if len(gear) > 1 and any(number in entries for number in gear):
+            numbers = ", ".join(f"{number}번" for number in gear)
+            notes.append(f"보호구 지적으로 보이는 건이 {len(gear)}개입니다({numbers}). 하루 1건만 쓸 수 있습니다.")
         return notes
+
+    def remember_edit(self, user_id: int, day: str, number: int) -> None:
+        """Tell today's conversation about a change made with a button."""
+        if day != today_kst().strftime("%Y-%m-%d"):
+            return
+        row = self.entry(user_id, day, number)
+        answer = entry_block(row) if row else f"■ {number}번 삭제"
+        self.save_turn(user_id, day, f"(버튼으로 {number}번을 직접 고침)", answer)
+
+    def entry(self, user_id: int, day: str, number: int):
+        return self.connection.execute(
+            "SELECT * FROM safety_entries WHERE user_id = ? AND day = ? AND number = ?", (user_id, day, number)
+        ).fetchone()
+
+    def all_entries(self, user_id: int) -> list:
+        return self.connection.execute(
+            "SELECT * FROM safety_entries WHERE user_id = ? ORDER BY day, number", (user_id,)
+        ).fetchall()
+
+    def unimproved(self, user_id: int) -> list:
+        """Findings whose improvement the user has not confirmed, newest first."""
+        return self.connection.execute(
+            "SELECT * FROM safety_entries WHERE user_id = ? AND improved = 0 AND duplicate_of IS NULL "
+            "AND inspection != '' ORDER BY day DESC, number",
+            (user_id,),
+        ).fetchall()
+
+    def mark_improved(self, user_id: int, day: str, number: int) -> bool:
+        row = self.entry(user_id, day, number)
+        if row is None or row["improved"]:
+            return False
+        action = f"{row['action']}, {IMPROVED_TEXT}" if row["action"] else IMPROVED_TEXT
+        with self.connection:
+            self.connection.execute(
+                "UPDATE safety_entries SET improved = 1, action = ? WHERE user_id = ? AND day = ? AND number = ?",
+                (action, user_id, day, number),
+            )
+        self.remember_edit(user_id, day, number)
+        return True
+
+    def search(self, user_id: int, words: list[str]) -> list:
+        """Entries that contain every word, newest first."""
+        rows = []
+        for row in reversed(self.all_entries(user_id)):
+            text = " ".join(str(row[key]) for key in ("title", "inspection", "hazard", "contractor", "action")).lower()
+            if row["duplicate_of"] is None and all(word.lower() in text for word in words):
+                rows.append(row)
+        return rows
+
+    def workbook(self, user_id: int, now: datetime) -> discord.File | None:
+        rows = self.all_entries(user_id)
+        if not rows:
+            return None
+        return discord.File(io.BytesIO(build_workbook(rows, now)), filename=f"safety_log_{now:%Y%m%d}.xlsx")
+
+    def due_backups(self, now: datetime) -> list[int]:
+        """Return who gets the Friday file now, and mark them so it is sent once."""
+        if now.weekday() != 4 or now.hour not in (17, 18):
+            return []
+        day = now.strftime("%Y-%m-%d")
+        with self.connection:
+            rows = self.connection.execute(
+                "SELECT user_id FROM safety_alerts WHERE enabled = 1 AND COALESCE(last_backup, '') != ?", (day,)
+            ).fetchall()
+            self.connection.execute("UPDATE safety_alerts SET last_backup = ? WHERE enabled = 1", (day,))
+        return [row["user_id"] for row in rows]
 
     def day_entries(self, user_id: int, day: str) -> list:
         return self.connection.execute(
@@ -607,16 +822,22 @@ class SafetyAssistant:
             self.connection.execute("DELETE FROM safety_entries WHERE user_id = ? AND day = ?", (user_id, day))
 
     def counts(self, user_id: int, now: datetime) -> tuple[int, int]:
+        """Return the counts of that day and of its week."""
+        next_week = week_start(now + timedelta(days=7))
         row = self.connection.execute(
             "SELECT COALESCE(SUM(day = ?), 0) AS today, COUNT(*) AS week "
-            "FROM safety_entries WHERE user_id = ? AND day >= ? AND kind = ? AND duplicate_of IS NULL",
-            (now.strftime("%Y-%m-%d"), user_id, week_start(now), MAIN_KIND),
+            "FROM safety_entries WHERE user_id = ? AND day >= ? AND day < ? AND kind = ? "
+            "AND duplicate_of IS NULL",
+            (now.strftime("%Y-%m-%d"), user_id, week_start(now), next_week, MAIN_KIND),
         ).fetchone()
         return row["today"], row["week"]
 
     def status_text(self, user_id: int, now: datetime) -> str:
         today, week = self.counts(user_id, now)
-        return f"현장 부적합 오늘 {today}/{DAILY_GOAL}건 · 이번 주 {week}/{WEEKLY_GOAL}건"
+        labels = ("오늘", "이번 주")
+        if now.date() != today_kst().date():
+            labels = (day_label(now.strftime("%Y-%m-%d")), "그 주")
+        return f"현장 부적합 {labels[0]} {today}/{DAILY_GOAL}건 · {labels[1]} {week}/{WEEKLY_GOAL}건"
 
     def week_hazards(self, user_id: int, now: datetime) -> dict[str, int]:
         rows = self.connection.execute(
@@ -763,7 +984,10 @@ class SafetyAssistant:
             now = today_kst()
             day = now.strftime("%Y-%m-%d")
             text, images = await self.read_message(message)
+            target, text = split_date(text, now)
             self.use_quota(user_id, day)
+            if target:
+                return await self.answer_for_past_day(user_id, now, target, text, images)
             history = self.history(user_id, day)
             history.append({"role": "user", "content": [*images, {"type": "text", "text": text}]})
             if "추천" in text and (used := self.week_hazards(user_id, now)):
@@ -771,10 +995,37 @@ class SafetyAssistant:
                 history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
             answer = review_output(await self.ask(history, now))
             self.save_turn(user_id, day, text, answer)
-            notes = self.save_entries(user_id, day, answer)
-            with self.connection:
-                self.connection.execute("INSERT OR IGNORE INTO safety_alerts(user_id) VALUES(?)", (user_id,))
+            notes = self.finish(user_id, day, text, answer)
             return split_reply(replace_count(answer, self.status_text(user_id, now), notes))
+
+    def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
+        """Save the entries of an answer and return everything the code noticed about them."""
+        notes = self.save_entries(user_id, day, answer)
+        names = names_in(f"{question}\n{answer}")
+        for number, entry in parse_entries(answer).items():
+            if entry:
+                # 금지어는 review_output이 이미 알린다.
+                notes += [note for note in entry_warnings(number, entry, names) if "금지어" not in note]
+        with self.connection:
+            self.connection.execute("INSERT OR IGNORE INTO safety_alerts(user_id) VALUES(?)", (user_id,))
+        return notes
+
+    async def answer_for_past_day(self, user_id: int, now: datetime, target: date, text: str, images: list) -> list[str]:
+        """Write or edit an earlier day's log. The log itself is the context, not today's conversation."""
+        day = target.isoformat()
+        rows = self.day_entries(user_id, day)
+        saved = "\n\n".join(entry_block(row) for row in rows) or "없음"
+        note = (
+            f"[참고] 이 입력은 {day} 업무일지에 대한 것이다. 새 건은 {max((r['number'] for r in rows), default=0) + 1}번부터 "
+            f"매긴다. 그날 이미 저장된 일지:\n{saved}"
+        )
+        content = [*images, {"type": "text", "text": text or "캡처를 변환해 줘"}, {"type": "text", "text": note}]
+        when = datetime(target.year, target.month, target.day, 12, tzinfo=KST)
+        answer = review_output(await self.ask([{"role": "user", "content": content}], when))
+        notes = self.finish(user_id, day, text, answer)
+        if any(parse_entries(answer).values()):
+            notes.insert(0, f"{day_label(day)} 업무일지에 저장했습니다.")
+        return split_reply(replace_count(answer, self.status_text(user_id, when), notes))
 
     async def ask(self, messages: list[dict], now: datetime) -> str:
         try:
@@ -874,6 +1125,233 @@ async def open_journal(bot, interaction: discord.Interaction) -> None:
     await interaction.followup.send(view=JournalView(bot, interaction.user.id))
 
 
+async def send_workbook(bot, interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=interaction.guild_id is not None, thinking=True)
+    try:
+        file = bot.safety.workbook(interaction.user.id, today_kst())
+    except ImportError:
+        await interaction.followup.send("`openpyxl` 패키지가 없습니다. 호스팅에서 requirements.txt를 다시 설치해 주세요.")
+        return
+    if file is None:
+        await interaction.followup.send("아직 저장된 업무일지가 없습니다.")
+    else:
+        await interaction.followup.send("📊 업무일지 엑셀입니다. **이번 주**와 **전체** 시트가 있습니다.", file=file)
+
+
+class FormFillModal(discord.ui.Modal):
+    """Ask for the blanks of a KakaoTalk form. Discord allows five inputs, so a sixth waits for the next press."""
+
+    def __init__(self, bot, content: str, missing: list[str]):
+        super().__init__(title="카톡 양식 채우기", timeout=900)
+        self.bot = bot
+        self.content = content
+        self.inputs = {}
+        for key in missing[:5]:
+            self.inputs[key] = discord.ui.TextInput(
+                required=False, max_length=300 if key == "violation" else 60,
+                style=discord.TextStyle.paragraph if key == "violation" else discord.TextStyle.short,
+            )
+            self.add_item(discord.ui.Label(
+                text=FORM_FIELDS[key][0], description="모르면 비워 두세요.", component=self.inputs[key]
+            ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        values = {key: item.value for key, item in self.inputs.items()}
+        form = copy_parts(self.content)[0]
+        filled = fill_form(form, values)
+        content = self.content.replace(form, filled)
+        if len(content) > 2000:
+            await interaction.response.send_message("내용이 너무 깁니다. 조금 줄여서 다시 입력해 주세요.", ephemeral=True)
+            return
+        await interaction.response.edit_message(content=content)
+        if filled == form:
+            return
+        number = re.search(r"(\d+)번 카톡 양식", content)
+        self.bot.safety.save_turn(
+            interaction.user.id, today_kst().strftime("%Y-%m-%d"),
+            f"({number.group(1) + '번 ' if number else ''}카톡 양식의 빈칸을 직접 채움)", f"```\n{filled}\n```",
+        )
+        left = [FORM_FIELDS[key][0] for key in missing_fields(filled)]
+        text = f"채웠습니다. 남은 칸: {', '.join(left)}" if left else "✅ 빈칸을 모두 채웠습니다."
+        await interaction.followup.send(text, ephemeral=True)
+
+
+class EntryEditModal(discord.ui.Modal):
+    def __init__(self, bot, row):
+        super().__init__(title=f"{day_label(row['day'])} {row['number']}번 수정", timeout=900)
+        self.bot = bot
+        self.row = row
+        short, long = discord.TextStyle.short, discord.TextStyle.paragraph
+        self.entry_title = discord.ui.TextInput(default=row["title"][:50], required=False, max_length=50, style=short)
+        self.inspection = discord.ui.TextInput(default=row["inspection"][:500], required=False, max_length=500, style=long)
+        self.hazard = discord.ui.Select(options=[
+            discord.SelectOption(label=hazard, value=hazard, default=hazard == row["hazard"]) for hazard in HAZARD_TYPES
+        ])
+        self.contractor = discord.ui.TextInput(default=row["contractor"][:80], required=False, max_length=80, style=short)
+        self.action_text = discord.ui.TextInput(default=row["action"][:500], required=False, max_length=500, style=long)
+        for text, description, item in (
+            ("제목", None, self.entry_title),
+            ("점검내용", "모두 지우고 저장하면 이 건을 삭제합니다.", self.inspection),
+            ("재해유형", None, self.hazard),
+            ("협력사명", None, self.contractor),
+            ("조치결과", "저장하면 실제로 한 조치로 보고 초안 표시를 뗍니다.", self.action_text),
+        ):
+            self.add_item(discord.ui.Label(text=text, description=description, component=item))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        def clean(item: discord.ui.TextInput) -> str:
+            return PHONE_RE.sub("[전화번호 삭제]", " ".join((item.value or "").split()))
+
+        await interaction.response.defer()
+        safety, user_id, day, number = self.bot.safety, interaction.user.id, self.row["day"], self.row["number"]
+        entry = None
+        if clean(self.inspection):
+            action = clean(self.action_text)
+            entry = {
+                "kind": self.row["kind"], "title": clean(self.entry_title), "inspection": clean(self.inspection),
+                "hazard": (self.hazard.values or [self.row["hazard"]])[0], "contractor": clean(self.contractor),
+                "action": action, "draft": 0, "improved": int(bool(IMPROVED_RE.search(action))),
+            }
+        async with safety.lock(user_id):
+            if safety.entry(user_id, day, number) is None:
+                await interaction.followup.send("이미 삭제된 건입니다.", ephemeral=True)
+                return
+            notes = safety.store_entries(user_id, day, {number: entry})
+            safety.remember_edit(user_id, day, number)
+        await interaction.edit_original_response(view=JournalDayView(self.bot, user_id, day))
+        text = f"✅ {number}번을 {'저장했습니다.' if entry else '삭제했습니다.'}"
+        if entry:
+            notes += entry_warnings(number, entry)
+        await interaction.followup.send("\n".join([text, *(f"- ⚠ {note}" for note in notes)]), ephemeral=True)
+
+
+def entry_options(rows: list) -> list[discord.SelectOption]:
+    return [
+        discord.SelectOption(
+            label=f"{day_label(row['day'])} {row['number']}번 {row['title'] or row['hazard']}"[:100],
+            value=f"{row['day']}:{row['number']}", description=row["inspection"][:100] or None,
+        )
+        for row in rows[:25]
+    ] or [discord.SelectOption(label="기록 없음", value="-")]
+
+
+class EntryEditSelect(discord.ui.Select):
+    def __init__(self, bot, rows: list):
+        super().__init__(custom_id="safety:v1:edit", placeholder="✏️ 수정할 건 고르기", options=entry_options(rows))
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
+        day, _, number = self.values[0].partition(":")
+        row = self.bot.safety.entry(interaction.user.id, day, int(number or 0))
+        if row is None:
+            await interaction.response.send_message("이미 삭제된 건입니다. 업무일지를 다시 열어 주세요.", ephemeral=True)
+            return
+        await interaction.response.send_modal(EntryEditModal(self.bot, row))
+
+
+class ImproveSelect(discord.ui.Select):
+    def __init__(self, bot, rows: list):
+        options = entry_options(rows)
+        super().__init__(
+            custom_id="safety:v1:improve", placeholder="✅ 개선된 것을 직접 본 건 고르기",
+            options=options, max_values=len(options),
+        )
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        safety, user_id, done = self.bot.safety, interaction.user.id, 0
+        async with safety.lock(user_id):
+            for value in self.values:
+                day, _, number = value.partition(":")
+                done += safety.mark_improved(user_id, day, int(number or 0))
+        await interaction.edit_original_response(view=ImproveView(self.bot, user_id))
+        await interaction.followup.send(f'✅ {done}건의 조치결과에 "{IMPROVED_TEXT}"을 넣었습니다.', ephemeral=True)
+
+
+class ImproveView(discord.ui.LayoutView):
+    """Findings still waiting for the user to see the improvement."""
+
+    def __init__(self, bot, user_id: int):
+        super().__init__(timeout=600)
+        text = discord.ui.TextDisplay
+        rows = bot.safety.unimproved(user_id)
+        children = [text(f"# 🔧 개선 확인 대기 {len(rows)}건\n현장에서 **직접 확인한 건만** 골라 주세요."), discord.ui.Separator()]
+        if rows:
+            lines = [
+                f"**{day_label(row['day'])} {row['number']}번**　{row['title'] or row['hazard']}\n"
+                f"-# {row['contractor']} · {row['inspection'][:80]}"
+                for row in rows[:15]
+            ]
+            if len(rows) > 15:
+                lines.append(f"-# 외 {len(rows) - 15}건")
+            children += [text("\n".join(lines)), discord.ui.ActionRow(ImproveSelect(bot, rows))]
+        else:
+            children.append(text("✅ 모두 확인했습니다."))
+        children.append(discord.ui.ActionRow(JournalMenuButton("home")))
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+class SearchView(discord.ui.LayoutView):
+    def __init__(self, bot, user_id: int, words: list[str]):
+        super().__init__(timeout=600)
+        text = discord.ui.TextDisplay
+        rows = bot.safety.search(user_id, words)
+        query = discord.utils.escape_markdown(" ".join(words))[:80]
+        children = [text(f"# 🔍 {query}\n업무일지 **{len(rows)}**건을 찾았습니다."), discord.ui.Separator()]
+        if rows:
+            lines = [
+                f"**{day_label(row['day'])} {row['number']}번**　{row['title'] or row['hazard']} · {row['contractor']}\n"
+                f"-# {row['inspection'][:120]}"
+                for row in rows[:12]
+            ]
+            if len(rows) > 12:
+                lines.append(f"-# 외 {len(rows) - 12}건. 단어를 더 넣으면 좁혀집니다.")
+            found = {row["day"] for row in rows}
+            days = [item for item in bot.safety.journal_days(user_id) if item["day"] in found]
+            children += [text("\n".join(lines)), discord.ui.ActionRow(JournalDaySelect(bot, days))]
+        else:
+            children.append(text("다른 단어로 찾아 보세요. 예: `검색 스토퍼`, `검색 CHENC 전도`"))
+        children.append(discord.ui.ActionRow(JournalMenuButton("home")))
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+class JournalMenuButton(
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel)"
+):
+    LABELS = {"home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀로 받기", "📊")}
+
+    def __init__(self, action: str, count: int = 0):
+        label, emoji = self.LABELS[action]
+        super().__init__(discord.ui.Button(
+            label=f"{label} ({count})" if count else label, emoji=emoji, custom_id=f"safety:v1:menu:{action}"
+        ))
+        self.action = action
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"])
+
+    async def callback(self, interaction: discord.Interaction):
+        bot = interaction.client
+        if self.action == "excel":
+            await send_workbook(bot, interaction)
+            return
+        await interaction.response.defer()
+        view = JournalView if self.action == "home" else ImproveView
+        await interaction.edit_original_response(view=view(bot, interaction.user.id))
+
+
+class JournalRestoreView(discord.ui.LayoutView):
+    """Registered at startup so selects on old messages keep working."""
+
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        for select in (JournalDaySelect(bot, []), EntryEditSelect(bot, []), ImproveSelect(bot, [])):
+            self.add_item(discord.ui.ActionRow(select))
+
+
 class JournalDaySelect(discord.ui.Select):
     def __init__(self, bot, days: list[dict]):
         options = [
@@ -951,12 +1429,12 @@ class JournalButton(
 
 
 class JournalView(discord.ui.LayoutView):
-    """Every saved day at a glance. Without a user it only restores the select after a restart."""
+    """Every saved day at a glance."""
 
-    def __init__(self, bot, user_id: int | None = None):
-        super().__init__(timeout=600 if user_id else None)
+    def __init__(self, bot, user_id: int):
+        super().__init__(timeout=600)
         text = discord.ui.TextDisplay
-        days = bot.safety.journal_days(user_id) if user_id else []
+        days = bot.safety.journal_days(user_id)
         now = today_kst()
         saved = {item["day"]: item for item in days}
         monday = date.fromisoformat(week_start(now))
@@ -966,7 +1444,7 @@ class JournalView(discord.ui.LayoutView):
             if offset < 5 or day in saved:
                 week_lines.append(self.day_line(day, saved.get(day), day == now.strftime("%Y-%m-%d")))
         earlier = [self.day_line(item["day"], item) for item in days if item["day"] < monday.isoformat()]
-        week = bot.safety.counts(user_id, now)[1] if user_id else 0
+        week = bot.safety.counts(user_id, now)[1]
         children = [
             text(f"# 📒 업무일지\n**이번 주**　{progress_bar(week, WEEKLY_GOAL, 5)}　**{week}** / {WEEKLY_GOAL}건"),
             discord.ui.Separator(),
@@ -975,11 +1453,13 @@ class JournalView(discord.ui.LayoutView):
         if earlier:
             more = f"\n-# 외 {len(earlier) - 10}일" if len(earlier) > 10 else ""
             children += [discord.ui.Separator(), text("### 지난 기록\n" + "\n".join(earlier[:10]) + more)]
-        if days or user_id is None:
+        if days:
             children.append(discord.ui.ActionRow(JournalDaySelect(bot, days)))
+            waiting = len(bot.safety.unimproved(user_id))
+            children.append(discord.ui.ActionRow(JournalMenuButton("improve", waiting), JournalMenuButton("excel")))
         else:
             children.append(text("아직 저장된 업무일지가 없습니다. 메모를 보내면 자동으로 쌓입니다."))
-        children.append(text(f"-# 최근 {JOURNAL_DAYS}일 동안 보관합니다."))
+        children.append(text(f"-# 최근 {JOURNAL_DAYS}일 동안 보관합니다. 찾기: DM으로 `검색 스토퍼`"))
         self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
 
     @staticmethod
@@ -1008,9 +1488,12 @@ class JournalDayView(discord.ui.LayoutView):
         size, hidden = 0, 0
         for row in kept:
             body = re.sub(r"(?m)^(점검내용|재해유형|협력사명|조치결과(?:\(초안\))?): ", r"* **\1**: ", entry_text(row))
-            tag = f"\n-# {OTHER_KIND}" if row["kind"] == OTHER_KIND else ""
+            tags = [OTHER_KIND] if row["kind"] == OTHER_KIND else []
+            if row["improved"]:
+                tags.append("✅ 개선 확인")
+            tag = f"\n-# {' · '.join(tags)}" if tags else ""
             card = f"### {row['number']}. {row['title'] or row['hazard']}{tag}\n{body}"
-            if size + len(card) > 3300 or len(children) > 24:
+            if size + len(card) > 3300 or len(children) > 18:
                 hidden += 1
                 continue
             size += len(card)
@@ -1030,6 +1513,8 @@ class JournalDayView(discord.ui.LayoutView):
             children.append(text("\n".join(footer)))
         actions = ("all", "each", "list", "delete") if kept else ("list",)
         children.append(discord.ui.ActionRow(*(JournalButton(action, day) for action in actions)))
+        if rows:
+            children.append(discord.ui.ActionRow(EntryEditSelect(bot, rows)))
         days = bot.safety.journal_days(user_id)
         if days:
             children.append(discord.ui.ActionRow(JournalDaySelect(bot, days)))
@@ -1039,7 +1524,7 @@ class JournalDayView(discord.ui.LayoutView):
 async def switch_alerts(bot, interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     if bot.safety.toggle_alerts(interaction.user.id):
-        text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수를 DM으로 보냅니다."
+        text = "🔔 알림을 켰습니다. 평일 07시에 점검 주제, 15시에 남은 건수, 금요일 17시에 엑셀을 DM으로 보냅니다."
     else:
         text = "🔕 알림을 껐습니다."
     await interaction.followup.send(text, ephemeral=True)
@@ -1048,7 +1533,8 @@ async def switch_alerts(bot, interaction: discord.Interaction) -> None:
 class SafetyReplyView(discord.ui.View):
     """Persistent buttons. A copy button is added only to log entries and KakaoTalk forms."""
 
-    def __init__(self, bot, copy: bool = True, reset: bool = True, alerts: bool = True, journal: bool = True):
+    def __init__(self, bot, copy: bool = True, reset: bool = True, alerts: bool = True, journal: bool = True,
+                 fill: bool = True):
         super().__init__(timeout=None)
         self.bot = bot
         if not copy:
@@ -1059,6 +1545,8 @@ class SafetyReplyView(discord.ui.View):
             self.remove_item(self.toggle_alerts)
         if not journal:
             self.remove_item(self.show_journal)
+        if not fill:
+            self.remove_item(self.fill_blanks)
 
     @discord.ui.button(label="복사용으로 받기", emoji="📋", custom_id="safety:v1:copy")
     async def copy_plain(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1067,6 +1555,20 @@ class SafetyReplyView(discord.ui.View):
         await interaction.response.send_message(parts[0], **options)
         for part in parts[1:]:
             await interaction.followup.send(part, **options)
+
+    @discord.ui.button(
+        label="빈칸 채우기", emoji="✏️", style=discord.ButtonStyle.primary, custom_id="safety:v1:fill"
+    )
+    async def fill_blanks(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # 팝업은 첫 응답으로만 열 수 있어서 defer하지 않는다.
+        content = interaction.message.content
+        missing = missing_fields(copy_parts(content)[0])
+        if missing:
+            await interaction.response.send_modal(FormFillModal(self.bot, content, missing))
+        else:
+            await interaction.response.send_message(
+                "빈칸이 없습니다. 고칠 내용은 `1번 확인자 바꿔줘`처럼 보내 주세요.", ephemeral=True
+            )
 
     @discord.ui.button(label="업무일지 보기", emoji="📒", custom_id="safety:v1:journal")
     async def show_journal(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1126,13 +1628,16 @@ class SafetyGuideView(discord.ui.LayoutView):
             line(),
             text(
                 "### 📒 업무일지 다시 보기\n만든 일지는 날짜별로 자동 저장되고, 같은 내용은 빠집니다.\n"
-                "`업무일지`　날짜 목록\n`12/22 일지`　그날 일지"
+                "`업무일지`　날짜 목록 · 수정 · 개선 확인 · 엑셀\n"
+                "`12/22 일지`　그날 일지\n`검색 스토퍼`　지난 일지 찾기\n"
+                "`어제 7F 대차 스토퍼 미체결`　어제 일지에 추가"
             ),
             discord.ui.ActionRow(journal_button),
             line(),
             text(
                 f"### 🔔 평일 알림 · {alerts}\n"
                 "**07시**　오늘의 점검 주제\n**15시**　남은 건수 (3건을 채우면 안 옵니다)\n"
+                "**금요일 17시**　업무일지 엑셀 백업\n"
                 "-# 처음 메모를 보내면 자동으로 켜집니다."
             ),
             discord.ui.ActionRow(alert_button, reset_button),

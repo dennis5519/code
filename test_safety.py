@@ -15,8 +15,10 @@ from aiohttp.test_utils import TestServer
 import safety
 from bot import Database, ShuffleBot, bot as discord_bot, on_message
 from safety import (
-    KST, ConfirmView, JournalButton, JournalDayView, JournalView, SafetyAssistant, SafetyError, SafetyGuideView,
-    SafetyReplyView, copy_parts, requested_journal, review_output, split_reply,
+    KST, ConfirmView, EntryEditModal, EntryEditSelect, FormFillModal, ImproveSelect, ImproveView, JournalButton,
+    JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError, SafetyGuideView,
+    SafetyReplyView, SearchView, copy_parts, fill_form, missing_fields, names_in, requested_journal, review_output,
+    search_words, split_date, split_reply,
 )
 
 ENTRY = "■ 1번 (현장 부적합 사항) 대차 보양\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도·조언 실시"
@@ -231,7 +233,7 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
                 await self.assistant.close()
 
 
-class ProgressTests(unittest.IsolatedAsyncioTestCase):
+class ProgressBase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.database = Database(Path(":memory:"))
         self.addCleanup(self.database.close)
@@ -245,6 +247,8 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         with patch("safety.today_kst", return_value=now), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x"}):
             return await self.assistant.answer(make_message(text))
 
+
+class ProgressTests(ProgressBase):
     async def test_daily_and_weekly_counts(self):
         chunks = await self.send(self.at(21), REPLY.replace("1/3건", "9/3건"))
         self.assertIn("오늘 1/3건 · 이번 주 1/15건", chunks[-1])
@@ -258,7 +262,8 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("오늘 1/3건 · 이번 주 2/15건", chunks[-1])
         chunks = await self.send(self.at(22), "■ 1번 삭제")
         self.assertIn("오늘 0/3건 · 이번 주 1/15건", chunks[-1])
-        self.assertIn("오늘 0/3건 · 이번 주 0/15건", self.assistant.status_text(1, self.at(28)))
+        with patch("safety.today_kst", return_value=self.at(28)):
+            self.assertIn("오늘 0/3건 · 이번 주 0/15건", self.assistant.status_text(1, self.at(28)))
         with patch("safety.today_kst", return_value=self.at(28)):
             self.assistant.purge_old()
         self.assertEqual(len(self.assistant.journal_days(1)), 1)
@@ -383,7 +388,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("### 지난 기록\n**12/14(월)**", text)
         [select] = [i for i in view.walk_children() if isinstance(i, discord.ui.Select)]
         self.assertEqual([o.value for o in select.options], ["2026-12-21", "2026-12-14"])
-        self.assertTrue(JournalView(client).is_persistent())
+        self.assertTrue(JournalRestoreView(client).is_persistent())
 
         day = JournalDayView(client, 1, "2026-12-21")
         text = "\n".join(i.content for i in day.walk_children() if isinstance(i, discord.ui.TextDisplay))
@@ -456,6 +461,172 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(word in text for word in safety.FORBIDDEN_WORDS))
 
 
+FULL_FORM = """[부적합 현황공유] 1226-안전 [번호]
+1. 작성자 : JK
+2. 협력사명 : CHENC
+3. 위치 : P4L 7F
+4. 담당자
+- 삼성물산 : [확인 필요]
+- 위반자 : 
+- 확인자 : [확인 필요]
+5. 팀리더 : 
+6. 유형 : 전도
+7. 기인물 : 보관함
+8. 현장 불합리사항
+- 스토퍼 미체결
+9. 위반항목
+- [확인 필요]"""
+
+
+def make_interaction(assistant, **extra):
+    return SimpleNamespace(
+        client=SimpleNamespace(safety=assistant), user=SimpleNamespace(id=1), guild_id=None,
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock()
+        ),
+        followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock(), **extra,
+    )
+
+
+class WorkflowTests(ProgressBase):
+    """Editing, back-dated memos, blanks, improvements, search and the Excel file."""
+
+    async def test_memo_for_an_earlier_day(self):
+        await self.send(self.at(21), REPLY)
+        second = ENTRY.replace("1번", "2번").replace("7F", "9F")
+        chunks = await self.send(self.at(22), second, "어제 9F 대차 보양 터짐")
+        self.assertIn("12/21(월) 업무일지에 저장", chunks[-1])
+        self.assertIn("12/21(월) 2/3건 · 그 주 2/15건", chunks[-1])
+        [question], when = self.assistant.ask.await_args.args
+        self.assertEqual(when.strftime("%m%d"), "1221")
+        self.assertEqual(question["content"][0]["text"], "9F 대차 보양 터짐")
+        self.assertIn("새 건은 2번부터", question["content"][1]["text"])
+        self.assertIn("점검내용: 7F", question["content"][1]["text"])
+        self.assertEqual(self.assistant.day_entries(1, "2026-12-22"), [])
+        self.assertEqual(self.assistant.history(1, "2026-12-22"), [])
+
+    def test_date_prefix(self):
+        now = self.at(22)
+        for text, expected in (
+            ("어제 7F 대차", ("2026-12-21", "7F 대차")), ("12/20 7F 대차", ("2026-12-20", "7F 대차")),
+            ("12월 20일: 7F 대차", ("2026-12-20", "7F 대차")), ("오늘 7F 대차", (None, "7F 대차")),
+            ("7/8열 대차", (None, "7/8열 대차")), ("P4L 7F F/56열 대차", (None, "P4L 7F F/56열 대차")),
+            ("22/6 구역 대차", (None, "22/6 구역 대차")),
+            ("[캡처 1장]\n어제 것", ("2026-12-21", "[캡처 1장]\n것")), ("[캡처 1장]", (None, "[캡처 1장]")),
+        ):
+            day, rest = split_date(text, now)
+            self.assertEqual((day and day.isoformat(), rest), expected, text)
+        for text in ("어제", "12/25 7F 대차 보양 터짐"):  # 25일은 미래이므로 작년으로 읽혀 보관 기간을 넘는다.
+            with self.assertRaises(SafetyError):
+                split_date(text, now)
+
+    async def test_code_checks_names_and_protective_gear(self):
+        gear = ENTRY.replace("7F", "안전모 미착용 7F")
+        named = gear.replace("1번", "2번").replace("7F", "8F").replace("지도·조언", "홍길동에게 지도·조언")
+        form = FULL_FORM.replace("- 확인자 : [확인 필요]", "- 확인자 : 홍길동 반장")
+        chunks = await self.send(self.at(21), f"{gear}\n\n{named}\n```\n{form}\n```")
+        self.assertIn("2번 일지에 사람 이름으로 보이는 '홍길동'", chunks[-1])
+        self.assertIn("보호구 지적으로 보이는 건이 2개", chunks[-1])
+        self.assertEqual(names_in(FULL_FORM), set())
+        self.assertIsNone(safety.PROTECTIVE_GEAR_RE.search("안전대 부착설비 미설치"))
+
+    async def test_fill_blanks_of_a_form(self):
+        self.assertEqual(
+            missing_fields(FULL_FORM), ["number", "violation", "samsung", "violator", "checker", "leader"]
+        )
+        filled = fill_form(FULL_FORM, {
+            "number": "12", "violation": "전도 방지 미흡\n- 고정 \\1 불량", "samsung": "김OO 010-1234-5678", "violator": "",
+        })
+        self.assertIn("1226-안전 12\n1. 작성자", filled)
+        self.assertTrue(filled.endswith("9. 위반항목\n- 전도 방지 미흡\n- 고정 \\1 불량"))
+        self.assertIn("- 삼성물산 : 김OO\n- 위반자 : \n", filled)
+        self.assertEqual(missing_fields(filled), ["violator", "checker", "leader"])
+        self.assertEqual(missing_fields(FULL_FORM.replace("- [확인 필요]", "- ")), missing_fields(FULL_FORM))
+
+        client = SimpleNamespace(safety=self.assistant)
+        content = f"📨 **1번 카톡 양식**\n```\n{FULL_FORM}\n```"
+        interaction = make_interaction(self.assistant, message=SimpleNamespace(content=content))
+        await SafetyReplyView(client).fill_blanks.callback(interaction)
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, FormFillModal)
+        self.assertEqual(len(modal.to_dict()["components"]), 5)
+        modal.inputs["number"]._value = "7"
+        await modal.on_submit(interaction)
+        self.assertIn("1226-안전 7", interaction.response.edit_message.await_args.kwargs["content"])
+        self.assertIn("팀리더", interaction.followup.send.await_args.args[0])
+
+    async def test_edit_an_entry(self):
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await self.send(self.at(21), ENTRY.replace("조치결과", "조치결과(초안)"))
+            client = SimpleNamespace(safety=self.assistant)
+            select = EntryEditSelect(client, self.assistant.day_entries(1, "2026-12-21"))
+            select._values = ["2026-12-21:1"]
+            interaction = make_interaction(self.assistant)
+            with patch.object(EntryEditSelect, "values", ["2026-12-21:1"]):
+                await select.callback(interaction)
+            modal = interaction.response.send_modal.await_args.args[0]
+            self.assertIsInstance(modal, EntryEditModal)
+            self.assertEqual(len(modal.to_dict()["components"]), 5)
+            for item, value in ((modal.entry_title, "대차"), (modal.inspection, "8F 충돌 위험 확인 010-1234-5678"),
+                                (modal.contractor, "CHENC"), (modal.action_text, "관리자에게 지도 및 조언")):
+                item._value = value
+            await modal.on_submit(interaction)
+            row = self.assistant.entry(1, "2026-12-21", 1)
+            self.assertEqual((row["title"], row["contractor"], row["draft"]), ("대차", "CHENC", 0))
+            self.assertEqual(row["hazard"], "충돌")
+            self.assertNotIn("5678", row["inspection"])
+            # 오늘 건은 AI도 고친 내용을 알게 된다.
+            self.assertIn("8F", self.assistant.history(1, "2026-12-21")[-1]["content"])
+
+            modal.inspection._value = " "
+            await modal.on_submit(interaction)
+            self.assertIsNone(self.assistant.entry(1, "2026-12-21", 1))
+
+    async def test_improvement_is_recorded_only_when_chosen(self):
+        await self.send(self.at(21), f"{ENTRY}\n\n{ENTRY.replace('1번', '2번').replace('7F', '9F')}")
+        client = SimpleNamespace(safety=self.assistant)
+        self.assertEqual(len(self.assistant.unimproved(1)), 2)
+        select = ImproveSelect(client, self.assistant.unimproved(1))
+        interaction = make_interaction(self.assistant)
+        with patch.object(ImproveSelect, "values", ["2026-12-21:1"]):
+            await select.callback(interaction)
+            await select.callback(interaction)
+        rows = self.assistant.day_entries(1, "2026-12-21")
+        self.assertEqual([row["action"] for row in rows], ["지도·조언 실시, 개선 상태 확인", "지도·조언 실시"])
+        self.assertEqual([row["number"] for row in self.assistant.unimproved(1)], [2])
+        self.assertTrue(ImproveView(client, 1).to_components())
+        await JournalMenuButton("improve").callback(interaction)
+        self.assertIsInstance(interaction.edit_original_response.await_args.kwargs["view"], ImproveView)
+
+    async def test_search(self):
+        await self.send(self.at(21), f"{ENTRY}\n\n{ENTRY.replace('1번', '2번').replace('OO이엔지', 'CHENC').replace('7F', '9F')}")
+        self.assertEqual([r["number"] for r in self.assistant.search(1, ["chenc", "충돌"])], [2])
+        self.assertEqual(self.assistant.search(2, ["충돌"]), [])
+        self.assertEqual(search_words("검색 CHENC 전도"), ["CHENC", "전도"])
+        self.assertIsNone(search_words("검색대 앞 통로 전도 위험"))
+        client = SimpleNamespace(safety=self.assistant)
+        for words in (["충돌"], ["없는말"]):
+            self.assertTrue(SearchView(client, 1, words).to_components())
+
+    async def test_excel_file_and_friday_backup(self):
+        import io
+
+        from openpyxl import load_workbook
+
+        self.assertIsNone(self.assistant.workbook(1, self.at(25)))
+        await self.send(self.at(14), REPLY)
+        await self.send(self.at(21), ENTRY.replace("OO이엔지", "=1+1"))
+        file = self.assistant.workbook(1, self.at(25))
+        book = load_workbook(io.BytesIO(file.fp.read()))
+        self.assertEqual(book.sheetnames, ["이번 주", "전체"])
+        self.assertEqual((book["이번 주"].max_row, book["전체"].max_row), (2, 3))
+        cell = book["이번 주"]["H2"]
+        self.assertEqual((cell.value, cell.data_type), ("=1+1", "s"))
+        self.assertEqual(self.assistant.due_backups(self.at(24, 17)), [])
+        self.assertEqual(self.assistant.due_backups(self.at(25, 17)), [1])
+        self.assertEqual(self.assistant.due_backups(self.at(25, 18)), [])
+
+
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_allowed_users_dms_are_handled(self):
         with (
@@ -479,8 +650,8 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         message = make_message("메모")
         await client.handle_safety_dm(message)
         views = [call.kwargs["view"] for call in message.channel.send.await_args_list]
-        for view in views[:2]:
-            self.assertEqual([i.label for i in view.children], ["복사용으로 받기"])
+        self.assertEqual([i.label for i in views[0].children], ["복사용으로 받기"])
+        self.assertEqual([i.label for i in views[1].children], ["복사용으로 받기", "빈칸 채우기"])
         self.assertEqual([i.label for i in views[2].children], ["업무일지 보기", "오늘 기록 초기화"])
 
         for error, text in ((SafetyError("키 없음"), "키 없음"), (ValueError("secret"), "오류가 났습니다")):
@@ -525,13 +696,15 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_alert_loop_sends_only_to_allowed_users(self):
         client = ShuffleBot()
-        client.safety = SimpleNamespace(due_alerts=lambda now: [(1, "아침"), (2, "아침")])
+        client.safety = SimpleNamespace(due_alerts=lambda now: [(1, "아침"), (2, "아침")], due_backups=lambda now: [1, 2],
+                                        workbook=lambda user_id, now: "파일")
         user = SimpleNamespace(send=AsyncMock())
         client.get_user = lambda user_id: user
         client.can_use_safety = lambda user_id: user_id == 1
         await client.safety_alerts.coro(client)
-        user.send.assert_awaited_once()
-        self.assertEqual([i.label for i in user.send.await_args.kwargs["view"].children], ["업무일지 보기", "알림 켜기/끄기"])
+        self.assertEqual(user.send.await_count, 2)
+        self.assertEqual(user.send.await_args.kwargs["file"], "파일")
+        self.assertEqual([i.label for i in user.send.await_args_list[0].kwargs["view"].children], ["업무일지 보기", "알림 켜기/끄기"])
 
     def test_bot_receives_dms(self):
         client = ShuffleBot()
