@@ -947,7 +947,7 @@ class RecordPager(discord.ui.View):
 
 
 # 코드 알림을 끄면 목록에서 숨기는 명령어
-CODE_COMMANDS = ("채널설정", "패널", "알림역할", "기록", "기록동기화", "상태", "코드등록", "일시정지", "재개", "테스트")
+CODE_COMMANDS = ("채널설정", "패널", "알림역할", "기록", "기록동기화", "상태", "코드등록", "일시정지", "재개", "테스트", "코드알림")
 
 
 class ShuffleBot(commands.Bot):
@@ -1007,7 +1007,7 @@ class ShuffleBot(commands.Bot):
             self.poll.start()
             self.resolve_links.start()
         else:
-            log.info("코드 알림 기능이 꺼져 있습니다. /코드알림 으로 켤 수 있습니다.")
+            log.info("코드 알림 기능이 꺼져 있습니다. 관리자가 DM으로 `코드알림 켜기`를 보내면 켜집니다.")
         self.refresh_panel.start()
         self.safety_alerts.start()
 
@@ -1162,7 +1162,7 @@ class ShuffleBot(commands.Bot):
     async def register_code(self, post: dict, code: str, bonus: str = "", wager: str = "") -> str:
         """Save and deliver a code typed by an admin. Returns the message to show them."""
         if not self.code_enabled:
-            return "코드 알림 기능이 꺼져 있습니다. `/코드알림`으로 먼저 켜 주세요."
+            return "코드 알림 기능이 꺼져 있습니다. 봇에게 DM으로 `코드알림 켜기`를 보내 먼저 켜 주세요."
         code = code.strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{8}", code):
             return "코드는 영문과 숫자 8자리여야 합니다. 다시 입력해 주세요."
@@ -1565,7 +1565,29 @@ class ShuffleBot(commands.Bot):
     async def before_safety_alerts(self):
         await self.wait_until_ready()
 
+    async def switch_code_alerts(self, enabled: bool) -> str:
+        """Turn the code alerts on or off and return the message to show."""
+        if enabled == self.code_enabled:
+            return f"코드 알림은 이미 {'켜져' if enabled else '꺼져'} 있습니다."
+        await self.set_code_enabled(enabled)
+        if enabled:
+            return "✅ 코드 알림을 켰습니다. 지금부터 올라오는 새 코드만 보냅니다. 꺼져 있던 동안의 코드는 보내지 않습니다."
+        return (
+            "⏹️ 코드 알림을 껐습니다. 설정과 코드 기록은 그대로 보관합니다. "
+            "다시 켜려면 봇에게 DM으로 `코드알림 켜기`를 보내세요."
+        )
+
     async def handle_safety_dm(self, message: discord.Message) -> None:
+        # 꺼져 있을 때는 /코드알림도 숨기므로, 다시 켜는 방법은 이 DM 문구뿐이다.
+        switch = re.fullmatch(r"/?코드\s*알[림람]\s*(켜기|끄기)", message.content.strip())
+        if switch and not message.attachments:
+            guild = self.drop_guild()
+            if message.author.id in ADMIN_IDS or (guild and guild.owner_id == message.author.id):
+                text = await self.switch_code_alerts(switch.group(1) == "켜기")
+            else:
+                text = "코드 알림은 관리자만 켜고 끌 수 있습니다."
+            await message.channel.send(text)
+            return
         day = None if message.attachments else requested_journal(message.content, datetime.now(KST))
         if day is not None:
             user_id = message.author.id
@@ -1653,16 +1675,7 @@ async def toggle_code_alerts(interaction: discord.Interaction, enabled: bool):
     if not await bot.is_admin(interaction):
         await interaction.followup.send("관리자만 사용할 수 있습니다.", ephemeral=True)
         return
-    if enabled == bot.code_enabled:
-        await interaction.followup.send(f"코드 알림은 이미 {'켜져' if enabled else '꺼져'} 있습니다.", ephemeral=True)
-        return
-    await bot.set_code_enabled(enabled)
-    await interaction.followup.send(
-        "✅ 코드 알림을 켰습니다. 지금부터 올라오는 새 코드만 보냅니다. 꺼져 있던 동안의 코드는 보내지 않습니다."
-        if enabled else
-        "⏹️ 코드 알림을 껐습니다. 설정과 코드 기록은 그대로 보관합니다. 업무일지 기능은 계속 사용할 수 있습니다.",
-        ephemeral=True,
-    )
+    await interaction.followup.send(await bot.switch_code_alerts(enabled), ephemeral=True)
 
 
 @bot.tree.command(name="도움말", description="봇 명령어와 사용 방법을 확인합니다.")
@@ -1673,8 +1686,7 @@ async def help_command(interaction: discord.Interaction):
         await interaction.response.send_message(
             "**업무일지 도우미 명령어**\n"
             "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
-            "`/업무일지` 날짜별 업무일지 보기와 복사\n"
-            "`/코드알림` 셔플 코드 알림 켜기 (지금 꺼져 있음)",
+            "`/업무일지` 날짜별 업무일지 보기와 복사",
             ephemeral=True,
         )
         return

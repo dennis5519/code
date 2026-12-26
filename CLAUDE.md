@@ -38,8 +38,8 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - `last_post_id`는 전송이 모두 끝난 뒤에만 전진한다. 진행 상태는 settings의 `catchup_before_id`,
   `catchup_latest_id`, `catchup_ready_until`에 있어 재시작 후 이어진다.
 - 중복 전송 방지는 `delivery_outbox`와 nonce `sb<post_id>`가 담당한다.
-- 코드 알림 전체는 settings의 `code_enabled`로 켜고 끈다(`/코드알림`, 값이 없으면 꺼짐). 꺼지면 `poll`과 `resolve_links`를 멈추고
-  `CODE_COMMANDS`를 숨긴다. 다시 켤 때 기준점을 지워 밀린 코드를 보내지 않는다. `refresh_panel`은 업무 기록 정리도 하므로 멈추지 않는다.
+- 코드 알림 전체는 settings의 `code_enabled`로 켜고 끈다(`/코드알림` 또는 관리자 DM `코드알림 켜기`/`끄기`, 값이 없으면 꺼짐). 꺼지면 `poll`과 `resolve_links`를 멈추고
+  `CODE_COMMANDS`(`/코드알림` 포함)를 숨긴다. 다시 켤 때 기준점을 지워 밀린 코드를 보내지 않는다. `refresh_panel`은 업무 기록 정리도 하므로 멈추지 않는다.
 - 패널 메시지는 하나만 유지하고 수정한다(`panel_message_id`).
 - 버튼 콜백은 DB 조회 전에 먼저 `defer`한다(테스트로 고정됨). 예외: 설정 팝업(modal)은 첫 응답으로만 열 수 있다.
 - 패널 수정은 핑을 울리지 않으므로 역할 멘션은 `send_drop_alert`의 새 메시지로 보낸다. 이전 알림은 지운다(공지 채널 제외).

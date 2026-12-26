@@ -371,7 +371,7 @@ class CodeFeatureSwitchTests(unittest.IsolatedAsyncioTestCase):
 
     async def start(self):
         client = ShuffleBot()
-        for name in (*bot_module.CODE_COMMANDS, "업무일지", "코드알림"):
+        for name in (*bot_module.CODE_COMMANDS, "업무일지"):
             async def callback(interaction: discord.Interaction):
                 pass
             client.tree.add_command(discord.app_commands.Command(name=name, description="설명", callback=callback))
@@ -398,7 +398,7 @@ class CodeFeatureSwitchTests(unittest.IsolatedAsyncioTestCase):
     async def test_off_by_default_and_safety_keeps_running(self):
         await asyncio.sleep(0.05)
         self.assertFalse(self.client.code_enabled)
-        self.assertEqual(self.names(self.client), {"업무일지", "코드알림"})
+        self.assertEqual(self.names(self.client), {"업무일지"})
         self.assertFalse(self.client.poll.is_running())
         self.assertFalse(self.client.resolve_links.is_running())
         self.assertTrue(self.client.safety_alerts.is_running())
@@ -410,6 +410,27 @@ class CodeFeatureSwitchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.client.safety, "purge_old") as purge:
             await self.client.refresh_panel.coro(self.client)
         purge.assert_called_once()
+
+    async def test_admin_can_switch_by_dm_without_using_the_ai(self):
+        self.client.safety.answer = AsyncMock()
+
+        async def send(text, user_id):
+            message = SimpleNamespace(
+                content=text, attachments=[], author=SimpleNamespace(id=user_id),
+                channel=SimpleNamespace(send=AsyncMock()),
+            )
+            await self.client.handle_safety_dm(message)
+            return message.channel.send.await_args.args[0]
+
+        with patch("bot.ADMIN_IDS", {1}):
+            self.assertIn("관리자만", await send("코드알림 켜기", 2))
+            self.assertFalse(self.client.code_enabled)
+            self.assertIn("켰습니다", await send("코드알림 켜기", 1))
+            self.assertIn("코드알림", self.names(self.client))
+            self.assertIn("이미 켜져", await send("코드 알람 켜기", 1))
+            self.assertIn("껐습니다", await send("코드알림 끄기", 1))
+        self.assertEqual(self.names(self.client), {"업무일지"})
+        self.client.safety.answer.assert_not_awaited()
 
     async def test_turning_on_skips_missed_codes_and_survives_restart(self):
         database = self.client.database
