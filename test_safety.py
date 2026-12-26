@@ -197,7 +197,7 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
 
     def api_reply(self, text, stop_reason="end_turn"):
         return {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": safety.MODEL,
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "test-model",
             "content": [{"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": text}],
             "stop_reason": stop_reason, "stop_sequence": None,
             "usage": {"input_tokens": 10, "output_tokens": 5},
@@ -208,10 +208,44 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
         chunks = await self.assistant.answer(make_message("P4L 7F 메모"))
         self.assertEqual(chunks[0], ENTRY_VIEW)
         headers, body = self.requests[0]
-        self.assertEqual(body["model"], safety.MODEL)
+        self.assertEqual(body["model"], "claude-sonnet-5-6")
+        self.assertIn("cache_control", body)
         self.assertEqual(body["fallbacks"], "default")
         self.assertIn("server-side-fallback-2026-07-01", headers.get("anthropic-beta", ""))
         self.assertIn(f"MMDD는 {safety.today_kst():%m%d}", body["system"][1]["text"])
+
+    async def test_model_choice_and_cost(self):
+        reply = self.api_reply(REPLY)
+        reply["usage"] = {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "cache_creation_input_tokens": 0,
+                          "cache_read_input_tokens": 1_000_000}
+        await self.serve_api(200, reply)
+        now = safety.today_kst()
+        for key, dollars in (("haiku", 0.61), ("sonnet", 12.1), ("opus", 24.2)):
+            self.assistant.set_model(key)
+            await self.assistant.answer(make_message("메모"))
+            headers, body = self.requests[-1]
+            self.assertEqual(body["model"], safety.AI_MODELS[key].id)
+            self.assertEqual("fallbacks" in body, key != "haiku")
+            self.assertEqual("anthropic-beta" in {name.lower() for name in headers}, key != "haiku")
+            cost = {row["model"]: row["dollars"] for row in self.assistant.month_cost(now)}
+            self.assertAlmostEqual(cost[key], dollars)
+        with self.assertRaises(ValueError):
+            self.assistant.set_model("unknown")
+
+        client = SimpleNamespace(safety=self.assistant, is_admin=AsyncMock(return_value=True))
+        view = safety.AiModelView(client)
+        self.assertTrue(view.to_components())
+        interaction = make_interaction(self.assistant)
+        with patch.object(discord.ui.Select, "values", ["haiku"]):
+            await view.choose(interaction)
+            self.assertEqual(self.assistant.model_key(), "haiku")
+            client.is_admin.return_value = False
+            self.assistant.set_model("opus")
+            await view.choose(interaction)
+            self.assertEqual(self.assistant.model_key(), "opus")
+        interaction.client = client
+        await JournalMenuButton("model").callback(interaction)
+        self.assertIn("관리자만", interaction.followup.send.await_args.args[0])
 
     async def test_api_failures_become_readable_messages(self):
         def error(kind, message="x"):
@@ -332,6 +366,7 @@ class ProgressTests(ProgressBase):
         self.assertTrue(view.to_components())
         buttons = {i.custom_id: i for i in view.walk_children() if isinstance(i, discord.ui.Button)}
         self.assertEqual(set(buttons), {"safety:v1:alerts", "safety:v1:reset", "safety:v1:journal"})
+        self.assertTrue(any(isinstance(i, JournalMenuButton) for i in view.walk_children()))
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=1), response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
             edit_original_response=AsyncMock(),

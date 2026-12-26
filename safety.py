@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -17,7 +18,32 @@ import discord
 log = logging.getLogger("safety")
 
 KST = timezone(timedelta(hours=9))
-MODEL = "claude-opus-5-6"
+
+
+@dataclass(frozen=True)
+class AiModel:
+    id: str
+    label: str
+    note: str
+    # 100만 토큰당 달러: 입력, 캐시 쓰기, 캐시 읽기, 출력
+    prices: tuple[float, float, float, float]
+    fallback: bool = True  # 거절된 요청을 서버가 다른 모델로 다시 처리하는 기능
+
+
+AI_MODELS = {
+    "haiku": AiModel(
+        "claude-haiku-5-5", "Haiku 5.5 · 절약", "가장 저렴합니다. 문구가 단순하거나 놓치는 것이 있을 수 있습니다.",
+        (0.10, 0.125, 0.01, 0.50), fallback=False,
+    ),
+    "sonnet": AiModel(
+        "claude-sonnet-5-6", "Sonnet 5.6 · 균형", "가격이 Opus의 절반입니다. 기본값입니다.", (2.0, 2.5, 0.10, 10.0)
+    ),
+    "opus": AiModel(
+        "claude-opus-5-6", "Opus 5.6 · 고품질", "가장 꼼꼼하지만 가장 비쌉니다.", (4.0, 5.0, 0.20, 20.0)
+    ),
+}
+DEFAULT_MODEL = "sonnet"
+WON_PER_DOLLAR = 1400  # 화면에 대략의 원화를 보여 주기 위한 값
 MAX_IMAGES = 5
 MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_EDGE = 2576
@@ -653,6 +679,13 @@ class SafetyAssistant:
                 day TEXT NOT NULL,
                 requests INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS safety_cost (
+                month TEXT NOT NULL,
+                model TEXT NOT NULL,
+                requests INTEGER NOT NULL,
+                dollars REAL NOT NULL,
+                PRIMARY KEY (month, model)
+            );
             CREATE TABLE IF NOT EXISTS safety_entries (
                 user_id INTEGER NOT NULL,
                 day TEXT NOT NULL,
@@ -694,6 +727,37 @@ class SafetyAssistant:
 
     def lock(self, user_id: int) -> asyncio.Lock:
         return self.locks.setdefault(user_id, asyncio.Lock())
+
+    def model_key(self) -> str:
+        row = self.connection.execute("SELECT value FROM settings WHERE key = 'safety_model'").fetchone()
+        return row["value"] if row and row["value"] in AI_MODELS else DEFAULT_MODEL
+
+    def set_model(self, key: str) -> None:
+        if key not in AI_MODELS:
+            raise ValueError(key)
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES('safety_model', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key,),
+            )
+
+    def record_cost(self, key: str, usage, now: datetime) -> None:
+        tokens = (
+            usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens, usage.output_tokens
+        )
+        dollars = sum((count or 0) * price for count, price in zip(tokens, AI_MODELS[key].prices)) / 1_000_000
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO safety_cost(month, model, requests, dollars) VALUES(?, ?, 1, ?) "
+                "ON CONFLICT(month, model) DO UPDATE SET requests = requests + 1, dollars = dollars + excluded.dollars",
+                (now.strftime("%Y-%m"), key, dollars),
+            )
+
+    def month_cost(self, now: datetime) -> list:
+        return self.connection.execute(
+            "SELECT * FROM safety_cost WHERE month = ? ORDER BY dollars DESC", (now.strftime("%Y-%m"),)
+        ).fetchall()
 
     def history(self, user_id: int, day: str) -> list[dict]:
         # 업무 내용을 오래 남기지 않도록 지난 날짜의 기록은 지운다.
@@ -1108,14 +1172,18 @@ class SafetyAssistant:
             raise SafetyError("`anthropic` 패키지가 없습니다. 호스팅에서 requirements.txt를 다시 설치해 주세요.") from error
         if self.client is None:
             self.client = anthropic.AsyncAnthropic(timeout=120, max_retries=2)
+        key = self.model_key()
+        model = AI_MODELS[key]
+        options = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"} if model.fallback else {}
+        if all(block["type"] == "text" for block in messages[-1]["content"]):
+            # 사진은 다음 요청에 다시 보내지 않으므로, 사진이 있으면 추가 요금이 드는 대화 캐시를 만들지 않는다.
+            options["cache_control"] = {"type": "ephemeral"}
         try:
             response = await self.client.beta.messages.create(
-                model=MODEL,
+                model=model.id,
                 max_tokens=16000,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
                 output_config={"effort": "medium"},
-                cache_control={"type": "ephemeral"},
+                **options,
                 system=[
                     {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
                     {"type": "text", "text": f"오늘 날짜: {now:%Y-%m-%d} (MMDD는 {now:%m%d})"},
@@ -1140,9 +1208,10 @@ class SafetyAssistant:
             raise SafetyError("AI 서버에 연결하지 못했습니다. 잠시 뒤에 다시 보내 주세요.") from error
 
         usage = response.usage
+        self.record_cost(key, usage, today_kst())
         log.info(
-            "AI 사용: 입력 %s, 캐시 %s, 출력 %s 토큰",
-            usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens,
+            "AI 사용(%s): 입력 %s, 캐시 %s, 출력 %s 토큰",
+            key, usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens,
         )
         if response.stop_reason == "refusal":
             raise SafetyError("AI가 답변을 거절했습니다. 표현을 바꿔서 다시 보내 주세요.")
@@ -1404,11 +1473,11 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model)"
 ):
     LABELS = {
         "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
-        "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"),
+        "week": ("이번 주 PDF", "📄"), "whole": ("전체 PDF", "🗂️"), "model": ("AI 모델·비용", "🤖"),
     }
 
     def __init__(self, action: str, count: int = 0):
@@ -1427,12 +1496,62 @@ class JournalMenuButton(
         if self.action == "excel":
             await send_workbook(bot, interaction)
             return
+        if self.action == "model":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if await bot.is_admin(interaction):
+                await interaction.followup.send(view=AiModelView(bot), ephemeral=True)
+            else:
+                await interaction.followup.send("AI 모델은 관리자만 바꿀 수 있습니다.", ephemeral=True)
+            return
         if self.action in ("week", "whole"):
             await send_pdf(bot, interaction, self.action)
             return
         await interaction.response.defer()
         view = JournalView if self.action == "home" else ImproveView
         await interaction.edit_original_response(view=view(bot, interaction.user.id))
+
+
+class AiModelView(discord.ui.LayoutView):
+    """This month's AI cost and the model choice. Admins only, because one setting serves everyone."""
+
+    def __init__(self, bot):
+        super().__init__(timeout=600)
+        self.bot = bot
+        text = discord.ui.TextDisplay
+        current = bot.safety.model_key()
+        rows = bot.safety.month_cost(today_kst())
+        dollars = sum(row["dollars"] for row in rows)
+        lines = [
+            f"**{AI_MODELS[row['model']].label}**　{row['requests']}회 · 1회 평균 약 "
+            f"{row['dollars'] / row['requests'] * WON_PER_DOLLAR:,.1f}원"
+            for row in rows if row["model"] in AI_MODELS
+        ]
+        self.select = discord.ui.Select(placeholder="AI 모델 바꾸기", options=[
+            discord.SelectOption(label=model.label, value=key, description=model.note, default=key == current)
+            for key, model in AI_MODELS.items()
+        ])
+        self.select.callback = self.choose
+        self.add_item(discord.ui.Container(
+            text(f"# 🤖 AI 모델과 비용\n지금 모델: **{AI_MODELS[current].label}**"),
+            discord.ui.Separator(),
+            text(
+                f"### 이번 달 약 {dollars * WON_PER_DOLLAR:,.0f}원 (${dollars:.2f})\n"
+                + ("\n".join(lines) or "아직 사용 기록이 없습니다.")
+            ),
+            discord.ui.ActionRow(self.select),
+            text(
+                "-# 바꾸면 다음 메모부터 적용됩니다.\n"
+                f"-# 토큰 수로 계산한 추정치입니다(1달러 = {WON_PER_DOLLAR:,}원). 실제 요금은 Claude Console에서 확인하세요."
+            ),
+            accent_color=discord.Color.from_rgb(255, 176, 0),
+        ))
+
+    async def choose(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        if not await self.bot.is_admin(interaction):
+            return
+        self.bot.safety.set_model(self.select.values[0])
+        await interaction.edit_original_response(view=AiModelView(self.bot))
 
 
 class JournalRestoreView(discord.ui.LayoutView):
@@ -1739,7 +1858,7 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "**금요일 17시**　업무일지 PDF 백업\n"
                 "-# 처음 메모를 보내면 자동으로 켜집니다."
             ),
-            discord.ui.ActionRow(alert_button, reset_button),
+            discord.ui.ActionRow(alert_button, reset_button, JournalMenuButton("model")),
             line(),
             text(
                 "-# 🔒 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정을 지켜 주세요.\n"
