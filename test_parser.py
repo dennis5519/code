@@ -7,17 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
-import aiohttp
 import discord
-from aiohttp import web
-from aiohttp.test_utils import TestServer
 
 from bot import (
     AdminLinkView,
     BACKFILL_MAX_PAGES,
     CodeDMView,
     CodeEntryModal,
-    LandingBlocked,
     CodePanelView,
     CodeView,
     Database,
@@ -27,8 +23,7 @@ from bot import (
     ShuffleBot,
     bot as discord_bot,
     calculate_backoff_seconds,
-    extract_landing_code,
-    is_allowed_landing_url,
+    is_community_link,
     is_quiet_time,
     on_ready as bot_on_ready,
     on_app_command_error,
@@ -36,7 +31,6 @@ from bot import (
     parse_posts,
     post_from_row,
     post_latest_panel,
-    test_link as link_test_command,
 )
 
 
@@ -109,7 +103,6 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "기록",
                 "기록동기화",
                 "상태",
-                "링크테스트",
                 "코드등록",
                 "일시정지",
                 "재개",
@@ -433,206 +426,78 @@ class FixedPanelTests(unittest.IsolatedAsyncioTestCase):
 POSTED_AT = datetime(2026, 10, 29, 17, 5, tzinfo=timezone.utc)  # KST 기준 10월 30일
 
 
-class LandingCodeTests(unittest.TestCase):
-    def test_picks_only_the_code_for_the_post_date(self):
-        page = (
-            "<script>29TH OCTOBER: ZZ99ZZ99</script>"
-            "<h2>28TH OCTOBER: OLD1CODE</h2><h2>29th October: \"<b>AB12CD34</b>\"</h2>"
-        )
-        self.assertEqual(extract_landing_code(page, POSTED_AT), "AB12CD34")
-
-    def test_reads_json_and_accepts_the_kst_date(self):
-        page = '{"posts": [{"cooked": "<p>30TH OCTOBER: AB12CD34</p>"}]}'
-        self.assertEqual(extract_landing_code(page, POSTED_AT), "AB12CD34")
-
-    def test_does_not_guess(self):
-        for page in (
-            "<p>AB12CD34</p>",
-            "<p>1ST OCTOBER: AB12CD34</p>",
-            "<p>29TH OCTOBER: TOMORROW</p>",
-            "<p>29TH OCTOBER: AB12CD34</p><p>29TH OCTOBER: CD34EF56</p>",
-        ):
-            self.assertIsNone(extract_landing_code(page, POSTED_AT), page)
-
-    def test_only_https_community_links_are_allowed(self):
-        self.assertTrue(is_allowed_landing_url("https://www.shufflecommunity.com/t/1"))
+class CommunityLinkTests(unittest.TestCase):
+    def test_only_https_community_links_are_queued(self):
+        self.assertTrue(is_community_link("https://www.shufflecommunity.com/t/1"))
         for url in (
             None,
             "http://shufflecommunity.com/t/1",
             "https://shufflecommunity.com.evil.test/",
             "https://user@shufflecommunity.com/",
         ):
-            self.assertFalse(is_allowed_landing_url(url), url)
+            self.assertFalse(is_community_link(url), url)
 
 
 class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
-    """Runs the real aiohttp path against a local HTTP server."""
-
     async def asyncSetUp(self):
-        self.hits = []
-
-        async def handle(request):
-            self.hits.append(request.path)
-            if request.path == "/page":
-                return web.Response(text="<h2>29TH OCTOBER: AB12CD34</h2>", content_type="text/html")
-            if request.path == "/spa.json":
-                return web.json_response({"cooked": "<p>29TH OCTOBER: AB12CD34</p>"})
-            if request.path == "/moved":
-                raise web.HTTPFound("/page")
-            if request.path == "/escape":
-                raise web.HTTPFound("http://outside.test/page")
-            if request.path == "/blocked":
-                return web.Response(status=403, headers={"cf-mitigated": "challenge"})
-            if request.path == "/big":
-                return web.Response(text="29TH OCTOBER: AB12CD34" + "x" * 1_100_000)
-            if request.path == "/spa":
-                return web.Response(text="loading", content_type="text/html")
-            raise web.HTTPNotFound()
-
-        app = web.Application()
-        app.router.add_get("/{path:.*}", handle)
-        self.server = TestServer(app)
-        await self.server.start_server()
-        self.root = str(self.server.make_url("/"))
-        allowed = patch("bot.is_allowed_landing_url", side_effect=lambda url: bool(url) and url.startswith(self.root))
-        allowed.start()
-        self.addCleanup(allowed.stop)
-
         self.client = ShuffleBot()
         self.client.database = Database(Path(":memory:"))
-        self.client.session = aiohttp.ClientSession()
         self.client.database.set_setting("drop_channel_id", 5)
         self.channel = SimpleNamespace(guild=None)
         self.client.get_channel = Mock(return_value=self.channel)
         self.client.update_panel_message = AsyncMock(return_value=SimpleNamespace(id=900))
-        self.client.fetch_browser_body = AsyncMock(side_effect=LandingBlocked("browser"))
+        self.client.ask_admins_for_code = AsyncMock(return_value=1)
 
     async def asyncTearDown(self):
-        await self.client.session.close()
-        await self.server.close()
         self.client.database.close()
 
-    def post(self, path, post_id=50):
+    def post(self, path="topic/1", post_id=50):
         return {
             "id": post_id, "code": None, "bonus": None, "users": None, "wager": None, "days": None,
-            "posted_at": POSTED_AT, "link": self.root + path, "url": f"https://t.me/shuffleboost/{post_id}",
+            "posted_at": POSTED_AT, "link": "https://shufflecommunity.com/" + path, "url": f"https://t.me/shuffleboost/{post_id}",
         }
 
-    async def resolve(self, path, post_id=50):
-        self.client.queue_links([self.post(path, post_id)])
+    async def run_links(self):
+        self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
         await self.client.resolve_links.coro(self.client)
 
-    async def test_code_is_read_and_delivered_for_page_json_and_redirect(self):
-        for post_id, path in enumerate(("page", "spa", "moved"), start=50):
-            with self.subTest(path=path):
-                await self.resolve(path, post_id)
-                self.assertEqual(self.client.database.get_code(post_id)["code"], "AB12CD34")
-                self.assertEqual(self.client.database.get_delivery(post_id)["state"], "sent")
-                self.assertEqual(self.client.database.pending_link_count(), 0)
-        self.assertEqual(self.client.update_panel_message.await_count, 3)
-        self.assertEqual(self.client.dm_queue.qsize(), 3)
-
-    async def test_poll_queues_link_posts_and_the_code_is_sent_once(self):
+    async def test_poll_queues_link_posts_and_admins_are_asked_once(self):
         database = self.client.database
         database.set_setting("last_post_id", 49)
-        self.client.fetch_page = AsyncMock(return_value=[dict(self.post("old", 49)), self.post("page", 50)])
+        self.client.fetch_page = AsyncMock(return_value=[self.post(post_id=49), self.post(post_id=50)])
 
         await self.client.poll.coro(self.client)
         self.assertEqual(database.get_setting("last_post_id"), "50")
-        self.assertEqual(database.pending_link_count(), 1)
-
         await self.client.resolve_links.coro(self.client)
-        await self.client.poll.coro(self.client)
-        await self.client.resolve_links.coro(self.client)
-        self.client.update_panel_message.assert_awaited_once()
-        self.assertEqual(self.client.dm_queue.qsize(), 1)
-
-    async def test_unusable_pages_stay_pending_and_send_nothing(self):
-        for post_id, path in enumerate(("missing", "blocked", "escape", "big"), start=50):
-            with self.subTest(path=path):
-                await self.resolve(path, post_id)
-                self.assertIsNone(self.client.database.get_code(post_id))
-        self.assertEqual(self.client.database.pending_link_count(), 4)
-        self.assertEqual(self.client.database.due_links(), [])
-        self.assertNotIn("/blocked.json", self.hits)
+        self.assertEqual(database.due_links(), [])
+        await self.run_links()
+        self.client.ask_admins_for_code.assert_awaited_once()
+        self.assertEqual(self.client.ask_admins_for_code.await_args.args[0]["id"], 50)
         self.client.update_panel_message.assert_not_awaited()
 
-    async def test_send_failure_is_retried_without_fetching_again(self):
-        self.client.update_panel_message.side_effect = [RuntimeError("temporary"), SimpleNamespace(id=900)]
-        await self.resolve("page")
-        self.assertEqual(self.client.database.pending_link_count(), 1)
-
-        self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
-        await self.client.resolve_links.coro(self.client)
-        self.assertEqual(self.client.database.get_delivery(50)["state"], "sent")
-        self.assertEqual(self.hits, ["/page"])
+    async def test_admins_are_asked_again_when_no_dm_was_delivered(self):
+        self.client.ask_admins_for_code.side_effect = [0, 1]
+        self.client.queue_links([self.post()])
+        for _ in range(3):
+            await self.run_links()
+        self.assertEqual(self.client.ask_admins_for_code.await_count, 2)
 
     async def test_late_code_does_not_replace_a_newer_panel(self):
         self.client.database.begin_delivery(60, "sb60")
         self.client.database.mark_sent(60, 900)
-        await self.resolve("page")
+        await self.client.register_code(self.post(), "AB12CD34")
         self.client.update_panel_message.assert_not_awaited()
         self.assertEqual(self.client.dm_queue.qsize(), 1)
 
     async def test_paused_bot_records_without_sending(self):
         self.client.paused = True
-        await self.resolve("page")
+        await self.client.register_code(self.post(), "AB12CD34")
         self.assertIsNotNone(self.client.database.get_code(50))
         self.assertEqual(self.client.database.pending_link_count(), 0)
         self.client.update_panel_message.assert_not_awaited()
 
-    async def test_link_command_reports_without_sending(self):
-        expected = {"page": "29 October: AB12CD34", "spa": "loading", "blocked": "browser", "missing": "읽지 못했"}
-        for path, text in expected.items():
-            interaction = SimpleNamespace(
-                response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
-            )
-            with (
-                self.subTest(path=path),
-                patch("bot.bot.require_admin", new_callable=AsyncMock, return_value=True),
-                patch("bot.bot.session", self.client.session),
-                patch("bot.bot.fetch_browser_body", self.client.fetch_browser_body),
-            ):
-                await link_test_command.callback(interaction, self.root + path)
-                self.assertIn(text, interaction.followup.send.await_args.args[0])
-        self.assertEqual(self.client.database.code_count(), 0)
-
-    async def test_browser_is_used_only_when_the_site_refuses(self):
-        await self.resolve("page", 50)
-        self.client.fetch_browser_body.assert_not_awaited()
-        self.client.fetch_browser_body.side_effect = None
-        self.client.fetch_browser_body.return_value = "<h2>29TH OCTOBER: CD34EF56</h2>"
-        await self.resolve("blocked", 51)
-        self.assertEqual(self.client.database.get_code(51)["code"], "CD34EF56")
-        self.assertEqual(self.client.database.get_delivery(51)["state"], "sent")
-
-    async def test_browser_is_not_started_without_enough_memory(self):
-        client = ShuffleBot()
-        client._launch_chromium = AsyncMock()
-        fake = SimpleNamespace(Error=RuntimeError, async_playwright=Mock())
-        with (
-            patch.dict("sys.modules", {"playwright": SimpleNamespace(), "playwright.async_api": fake}),
-            patch("bot.available_memory_mb", return_value=200),
-            self.assertRaisesRegex(LandingBlocked, "메모리 부족"),
-        ):
-            await client.fetch_browser_body("https://shufflecommunity.com/topic/1")
-        client._launch_chromium.assert_not_awaited()
-
-    async def test_only_an_explicit_link_test_ignores_the_memory_limit(self):
-        await self.resolve("blocked")
-        self.assertFalse(self.client.fetch_browser_body.await_args.args[1])
-        interaction = SimpleNamespace(
-            response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
-        )
-        with (
-            patch("bot.bot.require_admin", new_callable=AsyncMock, return_value=True),
-            patch("bot.bot.session", self.client.session),
-            patch("bot.bot.fetch_browser_body", self.client.fetch_browser_body),
-        ):
-            await link_test_command.callback(interaction, self.root + "blocked", True)
-        self.assertTrue(self.client.fetch_browser_body.await_args.args[1])
-
     def make_owner(self):
+        del self.client.ask_admins_for_code  # 실제 구현을 사용
         owner = SimpleNamespace(id=77, send=AsyncMock())
         self.channel.guild = SimpleNamespace(owner_id=77, get_role=Mock(return_value=None))
         self.client.get_user = Mock(return_value=owner)
@@ -642,12 +507,12 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
         )
         return owner, interaction
 
-    async def test_blocked_link_asks_admin_once_and_entered_code_is_delivered(self):
+    async def test_admin_card_and_entered_code_is_delivered(self):
         owner, interaction = self.make_owner()
         with patch("bot.ADMIN_IDS", set()):
-            await self.resolve("blocked")
-            self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
-            await self.client.resolve_links.coro(self.client)
+            self.client.queue_links([self.post()])
+            await self.run_links()
+            await self.run_links()
             owner.send.assert_awaited_once()
             view = owner.send.await_args.kwargs["view"]
             self.assertIsInstance(view, AdminLinkView)
@@ -674,24 +539,23 @@ class LinkResolutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_entries_are_rejected(self):
         for code, bonus in (("SHORT", ""), ("AB12-D34", ""), ("AB12CD34", "one")):
-            await self.client.register_code(self.post("page"), code, bonus)
+            await self.client.register_code(self.post(), code, bonus)
         self.assertEqual(self.client.database.code_count(), 0)
 
     async def test_entered_code_is_resent_after_a_failure_with_its_amount(self):
         self.client.update_panel_message.side_effect = [RuntimeError("temporary"), SimpleNamespace(id=900)]
-        self.assertIn("재시도", await self.client.register_code(self.post("page"), "AB12CD34", "1.50"))
-        self.client.database.connection.execute("UPDATE pending_links SET next_try_at = 0")
-        await self.client.resolve_links.coro(self.client)
+        self.assertIn("재시도", await self.client.register_code(self.post(), "AB12CD34", "1.50"))
+        await self.run_links()
         self.assertEqual(self.client.database.get_delivery(50)["state"], "sent")
         self.assertEqual((await self.client.dm_queue.get())["bonus"], "1.50")
-        self.assertEqual(self.hits, [])
+        self.client.ask_admins_for_code.assert_not_awaited()
 
     async def test_gives_up_after_a_day(self):
-        self.client.queue_links([self.post("missing")])
+        self.client.queue_links([self.post()])
         self.client.database.connection.execute("UPDATE pending_links SET created_at = 0")
         await self.client.resolve_links.coro(self.client)
         self.assertEqual(self.client.database.pending_link_count(), 0)
-        self.assertEqual(self.hits, [])
+        self.client.ask_admins_for_code.assert_not_awaited()
 
 
 def walk(components):

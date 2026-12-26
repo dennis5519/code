@@ -4,11 +4,10 @@ import logging
 import os
 import re
 import sqlite3
-import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import aiohttp
 import discord
@@ -22,15 +21,9 @@ TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
 BACKFILL_MAX_PAGES = max(1, int(os.getenv("BACKFILL_MAX_PAGES", "10")))
 POLL_CATCHUP_MAX_PAGES = max(2, int(os.getenv("POLL_CATCHUP_MAX_PAGES", "20")))
-LANDING_MAX_BYTES = 1_048_576
-LANDING_MAX_REDIRECTS = 3
-LANDING_CHECK_SECONDS = 10
-LANDING_MAX_RETRY_SECONDS = 300
-LANDING_BLOCKED_RETRY_SECONDS = 6 * 60 * 60
-LANDING_GIVE_UP_AFTER = timedelta(hours=24)
-LINK_BROWSER = os.getenv("LINK_BROWSER", "1").strip() != "0"
-BROWSER_MIN_FREE_MB = 600
-BROWSER_CHALLENGE_WAIT_SECONDS = 20
+LINK_CHECK_SECONDS = 10
+LINK_RETRY_SECONDS = 300
+LINK_GIVE_UP_AFTER = timedelta(hours=24)
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", "shufflebot.sqlite3"))
 PANEL_IMAGE_URL = os.getenv("PANEL_IMAGE_URL", "").strip()
 STALE_AFTER = timedelta(hours=3)
@@ -48,15 +41,6 @@ TELEGRAM_URL = f"https://t.me/s/{TG_CHANNEL}"
 KST = timezone(timedelta(hours=9))
 
 CODE_RE = re.compile(r"(?m)^\s*(?=[A-Z0-9]{8}\s*$)(?=.*[A-Z])(?=.*\d)[A-Z0-9]{8}\s*$")
-MONTHS = (
-    "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY",
-    "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
-)
-# 예: 29TH OCTOBER: "AB12CD34"
-LANDING_CODE_RE = re.compile(
-    rf"\b(\d{{1,2}})(?i:ST|ND|RD|TH)\s+((?i:{'|'.join(MONTHS)}))\s*:\s*[\"“”']?\s*"
-    r"(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)([A-Z0-9]{8})\b"
-)
 BONUS_RE = re.compile(
     r"\$([\d,]+(?:\.\d{1,2})?)\s+for\s+the\s+first\s+([\d,]+)\s+users?\b.*?"
     r"\$([\d,]+(?:\.\d{1,2})?)\s+wager\s+requirement\s+past\s+([\d,]+)\s+days?",
@@ -128,7 +112,7 @@ def parse_posts(html: str, channel: str = TG_CHANNEL) -> list[dict]:
     return sorted(posts, key=lambda post: post["id"])
 
 
-def is_allowed_landing_url(url: str | None) -> bool:
+def is_community_link(url: str | None) -> bool:
     if not url:
         return False
     parsed = urlparse(url)
@@ -139,88 +123,6 @@ def is_allowed_landing_url(url: str | None) -> bool:
         and parsed.username is None
         and parsed.password is None
     )
-
-
-def landing_text(body: str) -> str:
-    """Return the visible text of an HTML page or of every string in a JSON document."""
-    def strings(value):
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, (dict, list)):
-            for item in value.values() if isinstance(value, dict) else value:
-                yield from strings(item)
-
-    try:
-        body = "\n".join(strings(json.loads(body)))
-    except ValueError:
-        pass
-    soup = BeautifulSoup(body, "html.parser")
-    for tag in soup(["script", "style"]):
-        tag.decompose()
-    return soup.get_text(" ")
-
-
-def extract_landing_code(body: str, posted_at: datetime) -> str | None:
-    """Return the code listed for the post's date, or None unless exactly one matches."""
-    dates = {posted_at.astimezone(timezone.utc).date(), posted_at.astimezone(KST).date()}
-    allowed = {(date.month, date.day) for date in dates}
-    codes = {
-        code
-        for day, month, code in LANDING_CODE_RE.findall(landing_text(body))
-        if (MONTHS.index(month.upper()) + 1, int(day)) in allowed
-    }
-    return codes.pop() if len(codes) == 1 else None
-
-
-def describe_landing_page(body: str) -> str:
-    """Summarize what the bot can see on a page, for /링크테스트."""
-    text = " ".join(landing_text(body).split())
-    dated = [f"{day} {month.title()}: {code}" for day, month, code in LANDING_CODE_RE.findall(text)]
-    if dated:
-        heading, lines = "날짜별 코드를 읽었습니다. 글 날짜와 맞으면 자동 전송됩니다.", dated
-    else:
-        lines = [
-            text[max(0, match.start() - 50):match.end() + 30]
-            for match in re.finditer(r"\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8}\b", text)
-        ]
-        heading = (
-            "코드처럼 보이는 글자는 있지만 날짜 형식이 달라 자동 전송되지 않습니다."
-            if lines else "페이지는 열리지만 코드가 보이지 않습니다. 아래는 페이지 앞부분입니다."
-        )
-        lines = lines or [text[:500] or "(내용 없음)"]
-    content = "\n".join(dict.fromkeys(lines))[:1500].replace("`", "'")
-    return f"{heading}\n읽은 글자 수: {len(text):,}자\n```\n{content}\n```"
-
-
-def available_memory_mb() -> int | None:
-    """Free memory, honouring container limits. None when it cannot be determined."""
-    def read(path: str) -> str:
-        try:
-            return Path(path).read_text()
-        except OSError:
-            return ""
-
-    free = []
-    meminfo = re.search(r"MemAvailable:\s+(\d+) kB", read("/proc/meminfo"))
-    if meminfo:
-        free.append(int(meminfo.group(1)) * 1024)
-    for limit_path, usage_path, stat_path in (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat"),
-        (
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-            "/sys/fs/cgroup/memory/memory.stat",
-        ),
-    ):
-        limit, usage = read(limit_path).strip(), read(usage_path).strip()
-        if limit.isdigit() and usage.isdigit():
-            cache = re.search(r"^(?:total_)?inactive_file (\d+)", read(stat_path), re.MULTILINE)
-            free.append(int(limit) - int(usage) + (int(cache.group(1)) if cache else 0))
-    return max(0, min(free)) // 1_048_576 if free else None
-
-
-class LandingBlocked(Exception):
-    """The site refused automated access; do not retry aggressively."""
 
 
 class Database:
@@ -340,10 +242,10 @@ class Database:
             (datetime.now(timezone.utc).timestamp(),),
         ).fetchall()
 
-    def retry_link_later(self, post_id: int, delay_seconds: float) -> None:
+    def retry_link_later(self, post_id: int, delay_seconds: float, count: bool = True) -> None:
         self.connection.execute(
-            "UPDATE pending_links SET attempts = attempts + 1, next_try_at = ? WHERE post_id = ?",
-            (datetime.now(timezone.utc).timestamp() + delay_seconds, post_id),
+            "UPDATE pending_links SET attempts = attempts + ?, next_try_at = ? WHERE post_id = ?",
+            (int(count), datetime.now(timezone.utc).timestamp() + delay_seconds, post_id),
         )
         self.connection.commit()
 
@@ -696,16 +598,16 @@ class DismissLinkButton(discord.ui.DynamicItem[discord.ui.Button], template=r"sh
 
 
 class AdminLinkView(discord.ui.LayoutView):
-    """Asks an admin to read the code from a page the bot could not read."""
+    """Asks an admin to read the code from a link; the site blocks bots."""
 
-    def __init__(self, post: dict, reason: str):
+    def __init__(self, post: dict):
         super().__init__(timeout=None)
         preview = discord.utils.escape_markdown((post.get("text") or "").strip())[:500]
         links = link_buttons(post)
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(
-                    f"### 🔗 링크로 올라온 새 글\n{preview}\n-# POST #{post['id']} · {reason}"
+                    f"### 🔗 링크로 올라온 새 글\n{preview}\n-# POST #{post['id']}"
                 ),
                 discord.ui.Separator(),
                 discord.ui.TextDisplay("링크를 열어 코드를 확인한 뒤 **코드 입력**을 눌러 주세요."),
@@ -1032,8 +934,13 @@ class RecordPager(discord.ui.View):
 
 class ShuffleBot(commands.Bot):
     def __init__(self):
-        intents = discord.Intents.default()
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
+        # 슬래시 명령어와 버튼만 쓰므로 서버 정보만 받고, 메시지 캐시는 두지 않아 메모리를 아낀다.
+        super().__init__(
+            command_prefix=commands.when_mentioned,
+            intents=discord.Intents(guilds=True),
+            max_messages=None,
+            help_command=None,
+        )
         self.database: Database | None = None
         self.session: aiohttp.ClientSession | None = None
         self.consecutive_failures = 0
@@ -1044,8 +951,6 @@ class ShuffleBot(commands.Bot):
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
         self.delivery_lock = asyncio.Lock()
-        self.browser_lock = asyncio.Lock()
-        self.last_link_result = "아직 없음"
 
     async def setup_hook(self):
         self.database = Database(DATABASE_PATH)
@@ -1112,158 +1017,17 @@ class ShuffleBot(commands.Bot):
 
     def queue_links(self, posts: list[dict]) -> None:
         for post in posts:
-            if not post.get("code") and post.get("posted_at") and is_allowed_landing_url(post.get("link")):
+            if not post.get("code") and post.get("posted_at") and is_community_link(post.get("link")):
                 self.database.add_pending_link(post)
 
-    async def fetch_landing_body(self, url: str) -> str | None:
-        for _ in range(LANDING_MAX_REDIRECTS + 1):
-            if not is_allowed_landing_url(url):
-                log.warning("허용되지 않은 주소라 링크 확인을 중단합니다: %s", url)
-                return None
-            async with self.session.get(url, allow_redirects=False) as response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    url = urljoin(url, response.headers.get("Location", ""))
-                    continue
-                if response.headers.get("cf-mitigated") == "challenge":
-                    raise LandingBlocked(f"Cloudflare 보안 확인, HTTP {response.status}")
-                if response.status in {401, 403, 429}:
-                    raise LandingBlocked(f"HTTP {response.status}")
-                if response.status == 404:
-                    return None
-                response.raise_for_status()
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body += chunk
-                    if len(body) > LANDING_MAX_BYTES:
-                        log.warning("링크 페이지가 크기 제한을 초과했습니다: %s", url)
-                        return None
-                return body.decode("utf-8", errors="replace")
-        return None
-
-    async def read_landing_page(self, url: str, ignore_memory: bool = False) -> str | None:
-        """Read a page with aiohttp, falling back to Chromium only when the site refuses."""
-        try:
-            return await self.fetch_landing_body(url)
-        except LandingBlocked as error:
-            if not LINK_BROWSER:
-                raise
-            log.info("aiohttp 접속이 막혀 Chromium으로 확인합니다: %s", error)
-            return await self.fetch_browser_body(url, ignore_memory)
-
-    async def fetch_browser_body(self, url: str, ignore_memory: bool = False) -> str:
-        """Open the page in a plain Chromium that lives only for this call.
-
-        The browser does not disguise itself or solve challenges. If the site still
-        refuses it, LandingBlocked is raised and an admin is asked instead.
-        """
-        try:
-            from playwright.async_api import Error as PlaywrightError
-            from playwright.async_api import async_playwright
-        except ImportError as error:
-            raise LandingBlocked("Cloudflare 차단, playwright 미설치") from error
-        async with self.browser_lock:
-            free = available_memory_mb()
-            log.info("Chromium 실행 전 여유 메모리: %sMB (제한 무시: %s)", free, ignore_memory)
-            if not ignore_memory and free is not None and free < BROWSER_MIN_FREE_MB:
-                raise LandingBlocked(
-                    f"Cloudflare 차단, Chromium 메모리 부족: 여유 {free}MB / 필요 {BROWSER_MIN_FREE_MB}MB"
-                )
-            try:
-                async with async_playwright() as playwright:
-                    browser = await self._launch_chromium(playwright, PlaywrightError)
-                    try:
-                        return await asyncio.wait_for(self._read_with_browser(browser, url), timeout=75)
-                    finally:
-                        await browser.close()
-            except asyncio.TimeoutError as error:
-                raise LandingBlocked("Chromium 시간 초과") from error
-            except (PlaywrightError, OSError) as error:
-                log.warning("Chromium 확인 실패: %s", error)
-                reason = (str(error).strip().splitlines() or [type(error).__name__])[0]
-                raise LandingBlocked(f"Chromium 실행 실패: {reason[:200]}") from error
-
-    async def _launch_chromium(self, playwright, playwright_error):
-        options = {"headless": True, "args": ["--disable-dev-shm-usage", "--disable-gpu"]}
-        executable = os.getenv("CHROMIUM_PATH", "").strip()
-        if executable:
-            return await playwright.chromium.launch(executable_path=executable, **options)
-        try:
-            return await playwright.chromium.launch(**options)
-        except playwright_error as error:
-            if "Executable doesn't exist" not in str(error):
-                raise
-        log.info("Chromium을 처음 사용하므로 설치합니다.")
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "playwright", "install", "chromium", "--only-shell"
-        )
-        try:
-            return_code = await asyncio.wait_for(process.wait(), timeout=300)
-        except BaseException:
-            if process.returncode is None:
-                process.kill()
-            raise
-        if return_code != 0:
-            raise LandingBlocked(f"Chromium 설치 실패 (종료 코드 {return_code})")
-        return await playwright.chromium.launch(**options)
-
-    async def _read_with_browser(self, browser, url: str) -> str:
-        page = await browser.new_page()
-        challenged = False
-        status = None
-
-        async def guard(route):
-            request = route.request
-            leaving = (
-                request.is_navigation_request()
-                and request.frame == page.main_frame
-                and not is_allowed_landing_url(request.url)
-            )
-            if leaving or request.resource_type in {"image", "media", "font"}:
-                await route.abort()
-            else:
-                await route.continue_()
-
-        def on_response(response):
-            nonlocal challenged, status
-            if response.request.is_navigation_request() and response.frame == page.main_frame:
-                challenged = response.headers.get("cf-mitigated") == "challenge"
-                status = response.status
-
-        await page.route("**/*", guard)
-        page.on("response", on_response)
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        for _ in range(BROWSER_CHALLENGE_WAIT_SECONDS):
-            if not challenged:
-                break
-            await asyncio.sleep(1)
-        if challenged:
-            raise LandingBlocked("Chromium도 Cloudflare 보안 확인에 막힘")
-        if status is not None and status >= 400:
-            raise LandingBlocked(f"Chromium 접속 거부, HTTP {status}")
-        # 글이 스크립트로 늦게 그려지는 경우를 위해 잠시 기다린다.
-        await asyncio.sleep(3)
-        body = await page.content()
-        if len(body) > LANDING_MAX_BYTES * 3:
-            raise LandingBlocked("페이지가 너무 큼")
-        return body
-
-    async def fetch_landing_code(self, url: str, posted_at: datetime) -> str | None:
-        base = url.split("#")[0].split("?")[0].rstrip("/")
-        for target in (url, f"{base}.json"):
-            body = await self.read_landing_page(target)
-            code = extract_landing_code(body, posted_at) if body else None
-            if code:
-                return code
-        return None
-
-    @tasks.loop(seconds=LANDING_CHECK_SECONDS)
+    @tasks.loop(seconds=LINK_CHECK_SECONDS)
     async def resolve_links(self):
         for row in self.database.due_links():
             try:
                 await self.resolve_link(row)
             except Exception:
                 log.exception("링크 코드 처리 실패: post=%s", row["post_id"])
-                self.database.retry_link_later(row["post_id"], LANDING_MAX_RETRY_SECONDS)
+                self.database.retry_link_later(row["post_id"], LINK_RETRY_SECONDS, count=False)
 
     @resolve_links.before_loop
     async def before_resolve_links(self):
@@ -1271,44 +1035,27 @@ class ShuffleBot(commands.Bot):
 
     async def resolve_link(self, row) -> None:
         post_id = row["post_id"]
-        delay = min(LANDING_CHECK_SECONDS * 2 ** min(row["attempts"], 5), LANDING_MAX_RETRY_SECONDS)
         stored = self.database.get_code(post_id)
-        if stored:
-            post = post_from_row(stored)
-        else:
-            post = json.loads(row["payload"])
-            post["posted_at"] = datetime.fromisoformat(post["posted_at"])
-        code = post["code"]
-        if code is None:
+        if stored is None:
             age = datetime.now(timezone.utc).timestamp() - row["created_at"]
-            if age > LANDING_GIVE_UP_AFTER.total_seconds():
-                log.warning("링크에서 코드를 찾지 못해 포기합니다: post=%s", post_id)
+            if age > LINK_GIVE_UP_AFTER.total_seconds():
+                log.info("코드가 입력되지 않아 대기를 끝냅니다: post=%s", post_id)
                 self.database.remove_pending_link(post_id)
-                return
-            try:
-                code = await self.fetch_landing_code(post["link"], post["posted_at"])
-                result = "코드 발견" if code else "페이지에 날짜가 맞는 코드 없음"
-            except LandingBlocked as error:
-                result = f"사이트가 접속을 막음 ({error})"
-                delay = LANDING_BLOCKED_RETRY_SECONDS
-            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-                result = f"접속 실패 ({type(error).__name__})"
-            self.last_link_result = f"글 #{post_id}: {result}"
-            log.info("링크 확인 결과: %s", self.last_link_result)
-            if code is None:
-                self.database.retry_link_later(post_id, delay)
-                if row["attempts"] == 0:
-                    await self.ask_admins_for_code(post, result)
-                return
+            elif row["attempts"] == 0 and not await self.ask_admins_for_code(
+                self.database.pending_link_post(post_id)
+            ):
+                self.database.retry_link_later(post_id, LINK_RETRY_SECONDS, count=False)
+            else:
+                self.database.retry_link_later(post_id, LINK_GIVE_UP_AFTER.total_seconds())
+            return
 
-        post["code"] = code
-        self.database.save_post(post)
+        # 관리자가 입력했지만 전송에 실패한 코드
         if not self.paused:
             try:
-                await self.send_code(post)
+                await self.send_code(post_from_row(stored))
             except (discord.HTTPException, RuntimeError, aiohttp.ClientError) as error:
-                log.warning("링크 코드 전송 실패, 재시도합니다: post=%s %s", post_id, error)
-                self.database.retry_link_later(post_id, delay)
+                log.warning("입력된 코드 전송 실패, 재시도합니다: post=%s %s", post_id, error)
+                self.database.retry_link_later(post_id, LINK_RETRY_SECONDS)
                 return
         self.database.remove_pending_link(post_id)
 
@@ -1317,7 +1064,7 @@ class ShuffleBot(commands.Bot):
         channel = self.get_channel(int(channel_id)) if channel_id else None
         return getattr(channel, "guild", None)
 
-    async def ask_admins_for_code(self, post: dict, reason: str) -> None:
+    async def ask_admins_for_code(self, post: dict) -> int:
         guild = self.drop_guild()
         recipients = ADMIN_IDS or ({guild.owner_id} if guild else set())
         sent = 0
@@ -1325,12 +1072,13 @@ class ShuffleBot(commands.Bot):
             try:
                 user = self.get_user(user_id) or await self.fetch_user(user_id)
                 await user.send(
-                    view=AdminLinkView(post, reason), allowed_mentions=discord.AllowedMentions.none()
+                    view=AdminLinkView(post), allowed_mentions=discord.AllowedMentions.none()
                 )
                 sent += 1
             except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as error:
                 log.warning("관리자 코드 입력 요청 DM 실패 user=%s: %s", user_id, error)
         log.info("관리자 코드 입력 요청: post=%s 수신 %s명", post["id"], sent)
+        return sent
 
     async def register_code(self, post: dict, code: str, bonus: str = "", wager: str = "") -> str:
         """Save and deliver a code typed by an admin. Returns the message to show them."""
@@ -1354,7 +1102,7 @@ class ShuffleBot(commands.Bot):
             await self.send_code(post)
         except (discord.HTTPException, RuntimeError, aiohttp.ClientError) as error:
             log.warning("입력된 코드 전송 실패, 재시도합니다: post=%s %s", post["id"], error)
-            self.database.retry_link_later(post["id"], LANDING_CHECK_SECONDS)
+            self.database.retry_link_later(post["id"], LINK_CHECK_SECONDS)
             return f"`{code}` 코드를 저장했지만 전송하지 못해 자동으로 재시도합니다.\n원인: {error}"
         self.database.remove_pending_link(post["id"])
         note = "\n게시된 지 3시간이 지난 글이라 역할 멘션은 생략했습니다." if is_stale(post) else ""
@@ -1743,7 +1491,6 @@ async def help_command(interaction: discord.Interaction):
         "`/기록동기화 pages:10` Telegram 과거 기록 백필\n"
         "`/상태` 봇 상태 확인\n"
         "`/코드등록` 링크로 올라온 글의 코드를 직접 입력해 전송\n"
-        "`/링크테스트 url:주소` 링크 페이지에서 코드를 읽을 수 있는지 시험 (전송 안 함)\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,
@@ -1876,7 +1623,7 @@ async def show_status(interaction: discord.Interaction):
         f"마지막 조회: {last_checked}\n마지막 글 번호: {last_post}\n저장된 코드: {bot.database.code_count()}개\n"
         f"연속 실패: {bot.consecutive_failures}회\n일시정지: {'예' if bot.paused else '아니오'}\n"
         f"폴링 간격: {bot.current_poll_interval}초\n드랍 채널 ID: {channel_id}\n"
-        f"링크 확인 대기: {bot.database.pending_link_count()}개\n최근 링크 확인: {bot.last_link_result}{warning}",
+        f"코드 입력 대기: {bot.database.pending_link_count()}개{warning}",
         ephemeral=True,
     )
 
@@ -1885,32 +1632,6 @@ async def show_status(interaction: discord.Interaction):
 @discord.app_commands.describe(post="Telegram 글 번호 (비우면 대기 중인 최신 링크 글)")
 async def enter_code(interaction: discord.Interaction, post: discord.app_commands.Range[int, 1] | None = None):
     await open_code_entry(bot, interaction, post)
-
-
-@bot.tree.command(name="링크테스트", description="링크 페이지에서 코드를 읽을 수 있는지 시험합니다.")
-@discord.app_commands.describe(
-    url="shufflecommunity.com 링크",
-    ignore_memory="메모리가 부족해도 Chromium을 실행합니다. 봇이 꺼질 수 있습니다.",
-)
-async def test_link(interaction: discord.Interaction, url: str, ignore_memory: bool = False):
-    if not await bot.require_admin(interaction):
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    url = url.strip()
-    if not is_allowed_landing_url(url):
-        await interaction.followup.send("`https://shufflecommunity.com/...` 링크만 시험할 수 있습니다.", ephemeral=True)
-        return
-    try:
-        body = await bot.read_landing_page(url, ignore_memory)
-        result = "✅ 접속 성공. " + describe_landing_page(body) if body else (
-            "❌ 페이지를 읽지 못했습니다. (없는 페이지, 다른 사이트로 이동, 또는 1MB 초과)"
-        )
-    except LandingBlocked as error:
-        result = f"⛔ 코드를 읽지 못했습니다. ({error})"
-    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-        status = getattr(error, "status", None)
-        result = f"❌ 접속 실패: {type(error).__name__}" + (f" (HTTP {status})" if status else "")
-    await interaction.followup.send(result, ephemeral=True)
 
 
 @bot.tree.command(name="일시정지", description="코드 드랍을 일시정지합니다. 기록 조회는 계속됩니다.")
