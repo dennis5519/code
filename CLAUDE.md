@@ -7,19 +7,20 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 ## 명령
 
 - 설치: `pip install -r requirements.txt` (Python 3.12~3.13)
-- 테스트: `python -m unittest -v test_parser.py` (네트워크, 토큰 불필요)
+- 테스트: `python -m unittest -v test_parser.py test_safety.py` (네트워크, 토큰 불필요)
 - 실행: `python bot.py` (`.env`에 `DISCORD_TOKEN` 필요)
 
 ## 구조
 
-코드는 전부 `bot.py`, 테스트는 전부 `test_parser.py`(파서 외의 테스트도 포함).
+코드 알림은 전부 `bot.py`, 테스트는 `test_parser.py`(파서 외의 테스트도 포함).
+안전감시단 도우미는 `safety.py`와 `test_safety.py`. `bot.py`의 `on_message`가 DM을 넘긴다.
 
 - 파싱: `parse_posts`, `CODE_RE`, `BONUS_RE`. 코드는 단독 줄의 대문자+숫자 혼합 8자. 후보가 2개 이상이면 버림.
 - `Database`: 동기 sqlite3(WAL). 테이블은 `settings`, `processed_posts`, `codes`, `delivery_outbox`, `pending_links`, `user_preferences`.
 - UI: `CodePanelView`(현재 패널), `CopyCodeButton`(DynamicItem), `PreferenceView`, `RecordPager`.
   `CodeView`는 예전 메시지의 버튼 호환용. `CodeDMView`는 DM 카드, `PreferenceModal`은 설정 팝업.
 - `ShuffleBot`: 폴링, catch-up, 전송, DM 워커 3개.
-- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 11개(모두 관리자 전용). 패널 버튼은 누구나 사용.
+- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 12개(`/안전일지` 외에는 관리자 전용). 패널 버튼은 누구나 사용.
 
 ## 동작 흐름
 
@@ -48,5 +49,12 @@ UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목�
 - 일시정지 중 올라온 코드는 기록만 되고 재개 후에도 드랍되지 않는다.
 - 링크 페이지는 자동으로 읽지 않는다. 2026-12에 호스팅에서 시험한 결과 `shufflecommunity.com`은 aiohttp와
   Chromium 모두 Cloudflare 보안 확인에 막혔고, 호스팅 여유 메모리도 약 170MB뿐이다. 다시 넣지 않는다.
-- 메모리 절약을 위해 인텐트는 `guilds`만 쓰고 메시지 캐시는 끈다.
+- 메모리 절약을 위해 인텐트는 `guilds`와 `dm_messages`만 쓰고 메시지 캐시는 끈다.
 - 늦게 확인된 링크 코드는 더 최신 코드의 패널을 덮어쓰지 않고 DM만 보낸다.
+
+## 안전감시단 도우미
+
+- 사용자의 실제 업무용이다. `SYSTEM_PROMPT` 1~7장은 사용자가 준 원문이므로 임의로 고치지 않는다. 8장은 Discord 대화용 보충이다.
+- 사실을 지어내지 않는 것이 최우선이다. 반드시 지켜야 할 규칙(전화번호, 재해유형, 금지어)은 `review_output`이 코드로 다시 검사한다.
+- 업무 내용은 당일 기록만 DB에 두고, 사진은 저장하지 않으며, 로그에 내용을 남기지 않는다.
+- `anthropic`은 메모리를 약 60MB 쓰므로 처음 사용할 때만 import한다.

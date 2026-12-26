@@ -45,6 +45,9 @@ python bot.py
 - `BACKFILL_MAX_PAGES`: 시작 시 백필 페이지 수 (기본 10)
 - `POLL_CATCHUP_MAX_PAGES`: 중단 후 새 글 따라잡기 최대 페이지 수 (기본 20)
 - `DATABASE_PATH`: SQLite 파일 경로 (기본 `shufflebot.sqlite3`)
+- `ANTHROPIC_API_KEY`: 안전감시단 도우미가 쓰는 Claude API 키 (없으면 이 기능만 꺼짐)
+- `SAFETY_USER_IDS`: 도우미를 쓸 사용자 ID 목록 (쉼표 구분. `ADMIN_IDS`와 서버 소유자는 항상 가능)
+- `SAFETY_DAILY_LIMIT`: 한 사람이 하루에 보낼 수 있는 횟수 (기본 60)
 - `PANEL_IMAGE_URL`: 패널 상단에 표시할 배너 이미지 주소 (선택, 비우면 표시 안 함)
 - `STREAM_STATUS_TEXT`: Discord 스트리밍 상태 문구 (기본 `> yubin12 코드로 방송중 <`)
 - `STREAM_STATUS_URL`: 스트리밍 상태를 눌렀을 때 열 주소 (기본 `https://www.twitch.tv/yubin12`)
@@ -59,6 +62,7 @@ python bot.py
 - `/기록동기화 pages:10`: 과거 게시물을 드랍 없이 기록에 백필
 - `/상태`: 조회 시각, 마지막 글 번호, 코드 수, 실패/일시정지 상태 표시
 - `/코드등록 post:글번호`: 링크로 올라온 글의 코드를 직접 입력해 전송 (번호를 비우면 대기 중인 최신 링크 글)
+- `/안전일지`: 안전감시단 도우미 사용법
 - `/일시정지` / `/재개`: 코드 드랍을 일시정지/재개
 - `/테스트`: 패널 미리보기를 나에게만 표시 (기록에는 저장하지 않음)
 
@@ -70,10 +74,18 @@ python bot.py
 - **공지 채널**: 드랍 채널이 공지 채널이면 알림 메시지를 자동으로 발행하고 지우지 않습니다.
 - **DM 알림**: 복사/링크/DM 끄기 버튼이 있는 카드로 보냅니다. 최소 보너스 필터를 적용하되 금액을 알 수 없는 코드는 항상 보내며, 밤 무음을 켠 사용자에게는 23시~8시(한국 시간)에 소리 없이 보냅니다.
 
-## 파서 테스트
+## 안전감시단 도우미
+
+권한이 있는 사용자가 봇에게 DM으로 메모나 카톡 캡처를 보내면 부적합 카톡 양식과 안전점검일지 문구로 바꿔 줍니다. 번호와 건수는 한국 시간 기준 하루 동안 이어지고, 대화 기록은 다음 날 삭제됩니다. 사진은 저장하지 않습니다.
+
+- API 키는 [Claude Console](https://platform.claude.com)에서 만들어 `.env`의 `ANTHROPIC_API_KEY`에 넣습니다. 사용한 만큼 요금이 나오므로 Console에서 월 한도를 정해 두세요.
+- 보낸 글과 사진은 Anthropic으로 전송됩니다. 회사 보안 규정을 먼저 확인하세요.
+- 전화번호 삭제, 재해유형 목록, 금지어는 AI와 별도로 코드에서 한 번 더 검사합니다.
+
+## 테스트
 
 ```powershell
-python -m unittest -v test_parser.py
+python -m unittest -v test_parser.py test_safety.py
 ```
 
 로그는 콘솔과 `bot.log`에 기록됩니다. 설정과 코드 기록은 `shufflebot.sqlite3`에 저장됩니다.

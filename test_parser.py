@@ -104,6 +104,7 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "기록동기화",
                 "상태",
                 "코드등록",
+                "안전일지",
                 "일시정지",
                 "재개",
                 "테스트",

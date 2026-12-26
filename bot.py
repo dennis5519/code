@@ -17,6 +17,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from safety import GUIDE, SafetyAssistant, SafetyError, SafetyReplyView  # noqa: E402  (.env를 먼저 읽어야 함)
+
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
 BACKFILL_MAX_PAGES = max(1, int(os.getenv("BACKFILL_MAX_PAGES", "10")))
@@ -35,6 +37,11 @@ STREAM_STATUS_URL = os.getenv("STREAM_STATUS_URL", "https://www.twitch.tv/yubin1
 ADMIN_IDS = {
     int(user_id.strip())
     for user_id in os.getenv("ADMIN_IDS", "").split(",")
+    if user_id.strip().isdigit()
+}
+SAFETY_USER_IDS = {
+    int(user_id.strip())
+    for user_id in os.getenv("SAFETY_USER_IDS", "").split(",")
     if user_id.strip().isdigit()
 }
 TELEGRAM_URL = f"https://t.me/s/{TG_CHANNEL}"
@@ -934,10 +941,10 @@ class RecordPager(discord.ui.View):
 
 class ShuffleBot(commands.Bot):
     def __init__(self):
-        # 슬래시 명령어와 버튼만 쓰므로 서버 정보만 받고, 메시지 캐시는 두지 않아 메모리를 아낀다.
+        # 서버 정보와 봇에게 온 DM만 받고, 메시지 캐시는 두지 않아 메모리를 아낀다.
         super().__init__(
             command_prefix=commands.when_mentioned,
-            intents=discord.Intents(guilds=True),
+            intents=discord.Intents(guilds=True, dm_messages=True),
             max_messages=None,
             help_command=None,
         )
@@ -951,6 +958,7 @@ class ShuffleBot(commands.Bot):
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
         self.delivery_lock = asyncio.Lock()
+        self.safety: SafetyAssistant | None = None
 
     async def setup_hook(self):
         self.database = Database(DATABASE_PATH)
@@ -959,6 +967,8 @@ class ShuffleBot(commands.Bot):
             timeout=timeout,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ShuffleBoostMonitor/1.0"},
         )
+        self.safety = SafetyAssistant(self.database.connection, self.session)
+        self.safety.purge_old()
         self.paused = self.database.get_setting("paused") == "1"
         self.dm_workers = [
             asyncio.create_task(self.dm_worker(), name=f"dm-worker-{worker_id}")
@@ -973,6 +983,7 @@ class ShuffleBot(commands.Bot):
             )
         )
         self.add_view(CodeDMView(self, {"id": 0, "code": "TEST2026"}))
+        self.add_view(SafetyReplyView(self))
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
@@ -987,6 +998,8 @@ class ShuffleBot(commands.Bot):
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)
+        if self.safety:
+            await self.safety.close()
         if self.dm_workers:
             try:
                 await asyncio.wait_for(self.dm_queue.join(), timeout=3)
@@ -1238,6 +1251,8 @@ class ShuffleBot(commands.Bot):
     @tasks.loop(minutes=5)
     async def refresh_panel(self):
         """Grey out the panel once its code is no longer fresh."""
+        if self.safety:
+            self.safety.purge_old()
         try:
             async with self.delivery_lock:
                 await self._grey_out_stale_panel()
@@ -1445,6 +1460,28 @@ class ShuffleBot(commands.Bot):
         await self.wait_until_ready()
         await self.bootstrap()
 
+    def can_use_safety(self, user_id: int) -> bool:
+        guild = self.drop_guild()
+        return user_id in ADMIN_IDS | SAFETY_USER_IDS or bool(guild and guild.owner_id == user_id)
+
+    async def handle_safety_dm(self, message: discord.Message) -> None:
+        try:
+            async with message.channel.typing():
+                chunks = await self.safety.answer(message)
+        except SafetyError as error:
+            await message.reply(f"⚠️ {error}", mention_author=False)
+            return
+        except Exception:
+            log.exception("안전 도우미 처리 실패")
+            await message.reply("⚠️ 처리 중 오류가 났습니다. 다시 보내 주세요.", mention_author=False)
+            return
+        for index, chunk in enumerate(chunks, start=1):
+            has_form, last = chunk.startswith("```"), index == len(chunks)
+            view = SafetyReplyView(self, copy=has_form, reset=last) if has_form or last else None
+            await message.channel.send(
+                chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+
     async def is_admin(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id in ADMIN_IDS:
             return True
@@ -1477,6 +1514,21 @@ async def on_ready():
     log.info("Discord 연결 완료: %s (%s)", bot.user, bot.user.id if bot.user else "unknown")
 
 
+@bot.event
+async def on_message(message: discord.Message):
+    # 권한이 없는 사람의 DM에는 답하지 않는다. AI 사용료가 드는 기능이다.
+    if message.guild is None and not message.author.bot and bot.can_use_safety(message.author.id):
+        await bot.handle_safety_dm(message)
+
+
+@bot.tree.command(name="안전일지", description="안전감시단 도우미 사용법을 확인합니다.")
+async def safety_guide(interaction: discord.Interaction):
+    if not bot.can_use_safety(interaction.user.id):
+        await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
+        return
+    await interaction.response.send_message(GUIDE, view=SafetyReplyView(bot, copy=False), ephemeral=True)
+
+
 @bot.tree.command(name="도움말", description="봇 명령어와 사용 방법을 확인합니다.")
 async def help_command(interaction: discord.Interaction):
     if not await bot.require_admin(interaction):
@@ -1491,6 +1543,7 @@ async def help_command(interaction: discord.Interaction):
         "`/기록동기화 pages:10` Telegram 과거 기록 백필\n"
         "`/상태` 봇 상태 확인\n"
         "`/코드등록` 링크로 올라온 글의 코드를 직접 입력해 전송\n"
+        "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",
         ephemeral=True,
