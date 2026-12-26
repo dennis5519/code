@@ -744,6 +744,155 @@ class ContactTests(ProgressBase):
         self.assertEqual(self.assistant.contacts(1), {})
 
 
+class FakeDM:
+    """A DM channel that keeps the messages the bot sent."""
+
+    def __init__(self, bot_id=99, pinnable=True):
+        self.bot_id, self.pinnable, self.messages, self.fail = bot_id, pinnable, [], None
+
+    async def send(self, content=None, *, file=None, view=None, **_):
+        message = SimpleNamespace(
+            id=len(self.messages) + 1, content=content, author=SimpleNamespace(id=self.bot_id), pinned=False,
+            attachments=[self.stored(file)] if file else [],
+        )
+
+        async def pin():
+            if not self.pinnable:
+                raise discord.HTTPException(SimpleNamespace(status=400, reason=""), "no")
+            message.pinned = True
+
+        message.pin = pin
+        self.messages.append(message)
+        return message
+
+    @staticmethod
+    def stored(file):
+        return make_attachment(file.filename, data=file.fp.read())
+
+    async def listing(self, messages):
+        if self.fail:
+            raise self.fail
+        for message in messages:
+            yield message
+
+    def pins(self, limit):
+        return self.listing([m for m in reversed(self.messages) if m.pinned])
+
+    def history(self, limit):
+        return self.listing(list(reversed(self.messages)))
+
+    def get_partial_message(self, message_id):
+        async def edit(content, attachments):
+            message = next((m for m in self.messages if m.id == message_id), None)
+            if message is None:
+                raise discord.NotFound(SimpleNamespace(status=404, reason=""), "gone")
+            message.attachments = [self.stored(item) for item in attachments]
+        return SimpleNamespace(edit=edit)
+
+    def backups(self):
+        return [m for m in self.messages if m.attachments]
+
+
+class BackupTests(unittest.IsolatedAsyncioTestCase):
+    def start(self, dm, bot_id=99):
+        """A bot whose database was just created, as after the host wiped it."""
+        client = ShuffleBot()
+        database = Database(Path(":memory:"))
+        self.addCleanup(database.connection.close)
+        client.database, client.safety = database, SafetyAssistant(database.connection, None)
+        client._connection.user = SimpleNamespace(id=bot_id)
+        client.get_user = lambda user_id: SimpleNamespace(dm_channel=dm)
+        return client
+
+    def fill(self, client):
+        day = safety.today_kst().strftime("%Y-%m-%d")
+        client.safety.save_entries(1, day, ENTRY)
+        client.safety.save_turn(1, day, "메모", ENTRY)
+        client.safety.save_contacts(1, "CHENC", {"samsung": "김하나"})
+        client.safety.set_model("haiku")
+
+    async def test_wiped_database_is_restored_and_never_overwrites_the_backup(self):
+        for pinnable in (True, False):
+            with self.subTest(pinnable=pinnable):
+                dm = FakeDM(pinnable=pinnable)
+                first = self.start(dm)
+                await first.sync_backup(1)
+                self.assertEqual(dm.messages, [])  # 기록이 없으면 아무것도 보내지 않는다.
+                self.fill(first)
+                await first.sync_backup(1)
+                await first.sync_backup(1)
+                self.assertEqual(len(dm.messages), 1)
+                expected = first.safety.export_user(1)
+
+                second = self.start(dm)
+                dm.fail = discord.HTTPException(SimpleNamespace(status=500, reason=""), "down")
+                before = dm.messages[0].attachments
+                await second.sync_backup(1)
+                self.assertIs(dm.messages[0].attachments, before)
+                dm.fail = None
+                await second.sync_backup(1)
+                self.assertEqual(second.safety.export_user(1), expected)
+                self.assertIn("1일치 1건", dm.messages[-1].content)
+                self.assertEqual(len(dm.backups()), 1)
+
+                # 지운 내용도 보관 파일에 반영된다.
+                await second.safety.reset(1)
+                await second.sync_backup(1)
+                third = self.start(dm)
+                await third.sync_backup(1)
+                self.assertEqual(third.safety.export_user(1)["entries"], [])
+                self.assertEqual(len(dm.backups()), 1)
+
+    async def test_deleted_backup_is_sent_again(self):
+        dm = FakeDM()
+        client = self.start(dm)
+        self.fill(client)
+        await client.sync_backup(1)
+        dm.messages.clear()
+        client.safety.save_contacts(1, "CHENC", {"leader": "최넷"})
+        await client.sync_backup(1)
+        self.assertEqual(len(dm.backups()), 1)
+
+    async def test_file_can_be_moved_to_a_new_bot(self):
+        old_dm, new_dm = FakeDM(), FakeDM(bot_id=100)
+        old = self.start(old_dm)
+        self.fill(old)
+        await old.sync_backup(1)
+        raw = old_dm.messages[0].attachments[0]
+
+        new = self.start(new_dm, bot_id=100)
+        new.safety.answer = AsyncMock()
+        message = make_message(attachments=[raw])
+        message.channel = new_dm
+        await new.handle_safety_dm(message)
+        self.assertEqual(new.safety.export_user(1)["entries"], old.safety.export_user(1)["entries"])
+        self.assertEqual(new.safety.model_key(), safety.DEFAULT_MODEL)  # 받은 파일로는 모두의 설정을 바꾸지 않는다.
+        self.assertEqual(len(new_dm.backups()), 1)
+        await new.handle_safety_dm(message)
+        self.assertIn("덮어쓰지 않습니다", new_dm.messages[-1].content)
+        for data in (b"{", b"[]", b'{"format": "safety-journal-1", "entries": [{"day": 1}]}'):
+            message.attachments = [make_attachment("x.json", data=data)]
+            await new.handle_safety_dm(message)
+            self.assertIn("손상", new_dm.messages[-1].content)
+        new.safety.answer.assert_not_awaited()
+
+    async def test_numbers_continue_when_the_first_dm_arrives_after_a_wipe(self):
+        dm = FakeDM()
+        first = self.start(dm)
+        self.fill(first)
+        await first.sync_backup(1)
+        second = self.start(dm)
+        seen = []
+        second.safety.answer = AsyncMock(
+            side_effect=lambda message: seen.append(len(second.safety.export_user(1)["messages"])) or ["답"]
+        )
+        message = make_message("다음 메모")
+        typing = message.channel.typing
+        message.channel, dm.typing = dm, typing
+        await second.handle_safety_dm(message)
+        self.assertEqual(seen, [2])
+
+
 class PdfTests(ProgressBase):
     async def test_pdf_files(self):
         self.assertIsNone(await self.assistant.pdf(1, self.at(25), "week"))
@@ -844,7 +993,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_alert_loop_sends_only_to_allowed_users(self):
         client = ShuffleBot()
-        client.safety = SimpleNamespace(due_alerts=lambda now: [(1, "아침"), (2, "아침")], due_backups=lambda now: [1, 2],
+        client.safety = SimpleNamespace(backup_users=lambda: set(), due_alerts=lambda now: [(1, "아침"), (2, "아침")], due_backups=lambda now: [1, 2],
                                         backup_files=AsyncMock(return_value=["파일"]))
         user = SimpleNamespace(send=AsyncMock())
         client.get_user = lambda user_id: user

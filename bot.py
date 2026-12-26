@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
+    MAX_BACKUP_BYTES,
     JournalButton, JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError,
     SafetyGuideView, SafetyReplyView, SearchView, is_copyable, open_journal, requested_journal, search_words,
 )
@@ -972,6 +973,9 @@ class ShuffleBot(commands.Bot):
         self.dm_workers: list[asyncio.Task] = []
         self.delivery_lock = asyncio.Lock()
         self.safety: SafetyAssistant | None = None
+        self.backup_locks: dict[int, asyncio.Lock] = {}
+        self.backup_checked: set[int] = set()  # 되살릴 기록이 있는지 이미 확인한 사용자
+        self.backup_unreachable: set[int] = set()
 
     async def setup_hook(self):
         self.database = Database(DATABASE_PATH)
@@ -1534,10 +1538,61 @@ class ShuffleBot(commands.Bot):
         guild = self.drop_guild()
         return user_id in ADMIN_IDS | SAFETY_USER_IDS or bool(guild and guild.owner_id == user_id)
 
+    async def sync_backup(self, user_id: int, channel=None, save: bool = True) -> None:
+        """Restore a lost journal from the user's DM once, then keep the file there up to date.
+
+        Nothing is uploaded until the restore check has succeeded, so an empty database after a restart
+        can't overwrite a good backup.
+        """
+        if self.user is None or (channel is None and user_id in self.backup_unreachable):
+            return
+        async with self.backup_locks.setdefault(user_id, asyncio.Lock()):
+            try:
+                if channel is None:
+                    user = self.get_user(user_id) or await self.fetch_user(user_id)
+                    channel = user.dm_channel or await user.create_dm()
+                if user_id not in self.backup_checked:
+                    restored = await self.safety.restore_backup(channel, self.user.id, user_id)
+                    self.backup_checked.add(user_id)
+                    if restored and restored[1]:
+                        log.info("업무일지를 보관 파일에서 되살렸습니다: %s일 %s건", *restored)
+                        await channel.send(
+                            f"♻️ 봇이 재시작되면서 사라진 업무일지 **{restored[0]}일치 {restored[1]}건**을 되살렸습니다.",
+                            silent=True,
+                        )
+                if save:
+                    await self.safety.save_backup(channel, user_id)
+            except (discord.NotFound, discord.Forbidden) as error:
+                self.backup_unreachable.add(user_id)
+                log.warning("업무일지 보관 파일을 보낼 수 없는 사용자입니다: %s", error)
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as error:
+                log.warning("업무일지 보관 실패, 나중에 재시도합니다: %s", error)
+            except Exception:
+                # 보관에 문제가 있어도 답변과 알림은 계속되어야 한다.
+                log.exception("업무일지 보관 중 예상하지 못한 오류")
+
+    async def import_backup(self, message: discord.Message, attachment: discord.Attachment) -> None:
+        """Load a backup file the user saved from another bot's DM."""
+        text = "⚠️ 업무일지 보관 파일이 아니거나 파일이 손상되었습니다."
+        if attachment.size <= MAX_BACKUP_BYTES:
+            try:
+                days, count = self.safety.import_user(message.author.id, json.loads(await attachment.read()))
+                text = (
+                    f"♻️ 업무일지 **{days}일치 {count}건**을 불러왔습니다. `업무일지`를 보내 확인해 주세요." if count
+                    else "새로 불러올 일지가 없습니다. 이미 일지가 있는 날짜는 덮어쓰지 않습니다."
+                )
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+            except discord.HTTPException:
+                text = "⚠️ 파일을 받지 못했습니다. 다시 보내 주세요."
+        await message.channel.send(text)
+
     @tasks.loop(minutes=1)
     async def safety_alerts(self):
         """Send the weekday theme, the afternoon reminder and the Friday backup."""
         try:
+            for user_id in ADMIN_IDS | SAFETY_USER_IDS | self.safety.backup_users():
+                await self.sync_backup(user_id)
             for user_id, text in self.safety.due_alerts(datetime.now(KST)):
                 if not self.can_use_safety(user_id):
                     continue
@@ -1578,6 +1633,16 @@ class ShuffleBot(commands.Bot):
         )
 
     async def handle_safety_dm(self, message: discord.Message) -> None:
+        # 재시작 직후라면 답하기 전에 기록부터 되살려야 번호가 이어진다.
+        await self.sync_backup(message.author.id, message.channel, save=False)
+        await self.answer_safety_dm(message)
+        await self.sync_backup(message.author.id, message.channel)
+
+    async def answer_safety_dm(self, message: discord.Message) -> None:
+        backup = next((item for item in message.attachments if item.filename.lower().endswith(".json")), None)
+        if backup:
+            await self.import_backup(message, backup)
+            return
         # 꺼져 있을 때는 /코드알림도 숨기므로, 다시 켜는 방법은 이 DM 문구뿐이다.
         switch = re.fullmatch(r"/?코드\s*알[림람]\s*(켜기|끄기)", message.content.strip())
         if switch and not message.attachments:

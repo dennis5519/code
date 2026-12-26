@@ -1,6 +1,7 @@
 """건설현장 안전감시단 도우미: DM으로 받은 메모/캡처를 카톡 양식과 일지 문구로 바꾼다."""
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -361,6 +362,18 @@ def missing_fields(form: str) -> list[str]:
 
 CONTACT_FIELDS = ("samsung", "checker", "leader")  # 위반자는 건마다 다르므로 기억하지 않는다.
 CONTACT_DAYS = 90
+BACKUP_FORMAT = "safety-journal-1"
+BACKUP_FILENAME = "journal_backup.json"
+BACKUP_TEXT = (
+    "🔒 **업무일지 자동 보관 파일**\n"
+    "봇이 재시작되어 기록이 사라지면 이 파일로 자동으로 되살립니다. **이 메시지를 지우지 마세요.**\n"
+    "-# 봇을 새로 만들었다면 이 파일을 저장해서 새 봇에게 DM으로 보내세요. 사람 이름이 들어 있으니 남에게 보내지 마세요."
+)
+MAX_BACKUP_BYTES = 5 * 1024 * 1024
+BACKUP_ENTRY_FIELDS = {
+    "day": str, "number": int, "kind": str, "title": str, "hazard": str, "inspection": str,
+    "contractor": str, "action": str, "draft": int, "duplicate_of": int, "improved": int,
+}
 
 
 def field_value(form: str, key: str) -> str:
@@ -757,6 +770,161 @@ class SafetyAssistant:
                 "SELECT user_id, day, content FROM safety_messages WHERE role = 'assistant' ORDER BY id"
             ).fetchall():
                 self.save_entries(row["user_id"], row["day"], row["content"])
+
+    def export_user(self, user_id: int) -> dict:
+        """Everything needed to bring this user's journal back after the host loses the database."""
+        def rows(query: str) -> list[dict]:
+            return [dict(row) for row in self.connection.execute(query, (user_id,))]
+
+        return {
+            "format": BACKUP_FORMAT,
+            "entries": rows(
+                f"SELECT {', '.join(BACKUP_ENTRY_FIELDS)} FROM safety_entries WHERE user_id = ? ORDER BY day, number"
+            ),
+            "contacts": rows(
+                "SELECT contractor, field, value, last_used FROM safety_contacts WHERE user_id = ? "
+                "ORDER BY contractor_key, field"
+            ),
+            "messages": rows("SELECT day, role, content FROM safety_messages WHERE user_id = ? ORDER BY id"),
+            "alerts": rows(
+                "SELECT enabled, last_morning, last_afternoon, last_backup FROM safety_alerts WHERE user_id = ?"
+            ),
+            "model": self.model_key(),
+        }
+
+    def import_user(self, user_id: int, data, own_file: bool = False) -> tuple[int, int]:
+        """Merge a backup without touching days that already have entries. Return the restored days and entries.
+
+        The file may have been uploaded by a person, so every value is checked. Only a file that the bot
+        itself wrote may set the shared AI model.
+        """
+        if not isinstance(data, dict) or data.get("format") != BACKUP_FORMAT:
+            raise ValueError("not a journal backup")
+        today = today_kst().strftime("%Y-%m-%d")
+        entries, contacts = [], []
+        for item in data["entries"]:
+            entry = {}
+            for field, kind in BACKUP_ENTRY_FIELDS.items():
+                value = item[field]
+                if field == "duplicate_of" and value is None:
+                    entry[field] = None
+                elif type(value) is not kind:
+                    raise ValueError(field)
+                else:
+                    entry[field] = value
+            entry["day"] = date.fromisoformat(entry["day"]).isoformat()
+            entries.append({**entry, "user_id": user_id})
+        for item in data["contacts"]:
+            if item["field"] not in CONTACT_FIELDS:
+                raise ValueError("field")
+            contacts.append((
+                user_id, contractor_key(item["contractor"]), item["field"], item["contractor"],
+                clean_value(item["value"])[:60], date.fromisoformat(item["last_used"]).isoformat(),
+            ))
+        messages = [
+            (user_id, today, item["role"], str(item["content"])) for item in data["messages"] if item["day"] == today
+        ]
+        if [item[2] for item in messages] != ["user", "assistant"] * (len(messages) // 2):
+            raise ValueError("messages")
+        alerts = [
+            (user_id, int(bool(item["enabled"])), item["last_morning"], item["last_afternoon"], item["last_backup"])
+            for item in data["alerts"][:1]
+        ]
+
+        saved = {row["day"] for row in self.connection.execute(
+            "SELECT DISTINCT day FROM safety_entries WHERE user_id = ?", (user_id,)
+        )}
+        entries = [entry for entry in entries if entry["day"] not in saved]
+        names = ("user_id", *BACKUP_ENTRY_FIELDS)
+        with self.connection:
+            self.connection.executemany(
+                f"INSERT OR IGNORE INTO safety_entries({', '.join(names)}) VALUES(:{', :'.join(names)})", entries
+            )
+            self.connection.executemany("INSERT OR IGNORE INTO safety_contacts VALUES(?, ?, ?, ?, ?, ?)", contacts)
+            if not self.history(user_id, today):
+                self.connection.executemany(
+                    "INSERT INTO safety_messages(user_id, day, role, content) VALUES(?, ?, ?, ?)", messages
+                )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO safety_alerts(user_id, enabled, last_morning, last_afternoon, last_backup) "
+                "VALUES(?, ?, ?, ?, ?)", alerts,
+            )
+        if own_file and data.get("model") in AI_MODELS and self.setting("safety_model") is None:
+            self.set_model(data["model"])
+        self.purge_old()
+        return len({entry["day"] for entry in entries}), len(entries)
+
+    def setting(self, key: str) -> str | None:
+        row = self.connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def backup_users(self) -> set[int]:
+        return {row["user_id"] for row in self.connection.execute(
+            "SELECT user_id FROM safety_alerts UNION SELECT user_id FROM safety_entries "
+            "UNION SELECT user_id FROM safety_contacts"
+        )}
+
+    async def restore_backup(self, channel, bot_id: int, user_id: int) -> tuple[int, int] | None:
+        """Bring the journal back from the file in this DM if the local database was lost."""
+        key = f"safety_backup:{user_id}"
+        if self.setting(key) is not None:
+            return None  # 저장 파일이 그대로 있다.
+        found = None
+        # 고정된 메시지를 먼저 보고, 고정하지 못했을 때를 대비해 최근 대화도 찾는다.
+        for messages in (channel.pins(limit=50), channel.history(limit=500)):
+            async for message in messages:
+                if message.author.id == bot_id and any(
+                    item.filename == BACKUP_FILENAME for item in message.attachments
+                ):
+                    found = message
+                    break
+            if found:
+                break
+        if found is None:
+            return None
+        attachment = next(item for item in found.attachments if item.filename == BACKUP_FILENAME)
+        raw = await attachment.read()
+        try:
+            restored = self.import_user(user_id, json.loads(raw), own_file=True)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            log.error("보관 파일을 읽을 수 없어 새로 만듭니다.")
+            return None
+        self.save_backup_state(key, found.id, "")
+        return restored
+
+    def save_backup_state(self, key: str, message_id: int, digest: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, f"{message_id}:{digest}"),
+            )
+
+    async def save_backup(self, channel, user_id: int) -> None:
+        """Keep one file in the DM up to date. Editing it sends no notification."""
+        key = f"safety_backup:{user_id}"
+        data = self.export_user(user_id)
+        raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        message_id, _, saved = (self.setting(key) or "").partition(":")
+        if saved == digest or not (message_id or data["entries"] or data["contacts"] or data["messages"]):
+            return
+
+        def file() -> discord.File:
+            return discord.File(io.BytesIO(raw), filename=BACKUP_FILENAME)
+
+        if message_id:
+            try:
+                await channel.get_partial_message(int(message_id)).edit(content=BACKUP_TEXT, attachments=[file()])
+                self.save_backup_state(key, int(message_id), digest)
+                return
+            except (discord.NotFound, discord.Forbidden):
+                pass  # 지워졌거나 봇(토큰)이 바뀌었다. 새로 보낸다.
+        message = await channel.send(BACKUP_TEXT, file=file(), silent=True)
+        self.save_backup_state(key, message.id, digest)
+        try:
+            await message.pin()
+        except discord.HTTPException as error:
+            log.warning("보관 파일을 고정하지 못했습니다: %s", error)
 
     def lock(self, user_id: int) -> asyncio.Lock:
         return self.locks.setdefault(user_id, asyncio.Lock())
@@ -2069,6 +2237,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             text(
                 "-# 🔒 글과 사진은 AI(Anthropic)로 전송됩니다. 회사 보안 규정을 지켜 주세요.\n"
                 f"-# 🗑️ 메모와 카톡 양식은 다음 날 지워지고, 일지 문구와 담당자 이름만 {JOURNAL_DAYS}일 보관합니다.\n"
+                "-# 💾 고정된 **자동 보관 파일**은 기록을 되살릴 때 쓰니 지우지 마세요.\n"
                 "-# ✅ 일지에 넣기 전에 내용을 꼭 확인해 주세요."
             ),
             accent_color=discord.Color.from_rgb(255, 176, 0),
