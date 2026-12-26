@@ -13,10 +13,14 @@ from aiohttp.test_utils import TestServer
 
 import safety
 from bot import Database, ShuffleBot, bot as discord_bot, on_message
-from safety import KST, SafetyAssistant, SafetyError, SafetyReplyView, plain_text, review_output, split_reply
+from safety import KST, SafetyAssistant, SafetyError, SafetyReplyView, copy_parts, review_output, split_reply
 
-ENTRY = "■ 1번 (현장 부적합 사항)\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도·조언 실시"
+ENTRY = "■ 1번 (현장 부적합 사항) 대차 보양\n점검내용: 7F 충돌 위험 확인\n재해유형: 충돌\n협력사명: OO이엔지\n조치결과: 지도·조언 실시"
 FORM = "```\n[부적합 현황공유] 1226-안전 [번호]\n1. 작성자 : JK\n```"
+ENTRY_VIEW = (
+    "### 1. 대차 보양\n-# 현장 부적합 사항\n* **점검내용**: 7F 충돌 위험 확인\n* **재해유형**: 충돌\n"
+    "* **협력사명**: OO이엔지\n* **조치결과**: 지도·조언 실시"
+)
 REPLY = f"{ENTRY}\n\n{FORM}\n\n⚠ 확인사항: 1번 담당자\n📋 현장 부적합 1/3건"
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
 
@@ -41,19 +45,35 @@ def make_attachment(name, url="", size=40, width=100, height=200, content_type="
 
 
 class FormattingTests(unittest.TestCase):
-    def test_entries_and_forms_become_separate_messages(self):
-        chunks = split_reply(REPLY)
-        self.assertEqual(chunks, [ENTRY, FORM, "⚠ 확인사항: 1번 담당자\n📋 현장 부적합 1/3건"])
-        self.assertTrue(plain_text(chunks[1]).startswith("[부적합"))
-        self.assertNotIn("```", plain_text(chunks[1]))
+    def test_entries_come_first_then_forms_then_questions(self):
+        second = ENTRY.replace("1번", "2번").replace("대차 보양", "보관함").replace("조치결과", "조치결과(초안)")
+        chunks = split_reply(f"{ENTRY}\n\n{FORM}\n\n{second}\n\n{FORM}\n\n⚠ 확인사항:\n- 2번: 담당자\n📋 현장 부적합 2/3건")
+        self.assertEqual(len(chunks), 4)
+        self.assertTrue(chunks[0].startswith(ENTRY_VIEW + "\n\n### 2. 보관함\n"))
+        self.assertIn("* **조치결과(초안)**: ", chunks[0])
+        self.assertEqual(chunks[1], f"📨 **1번 카톡 양식**\n{FORM}")
+        self.assertTrue(chunks[2].startswith("📨 **2번"))
+        self.assertEqual(chunks[3], "⚠ **확인사항**:\n- 2번: 담당자\n📋 현장 부적합 2/3건")
 
-    def test_long_forms_stay_inside_the_limit_and_the_code_block(self):
+        self.assertEqual(copy_parts(chunks[0])[0], ENTRY.split("\n", 1)[1])
+        self.assertEqual(len(copy_parts(chunks[0])), 2)
+        self.assertEqual(copy_parts(chunks[1]), [FORM.strip("`\n")])
+
+    def test_other_replies_are_kept_whole(self):
+        for text in ("안전난간 상태\n개구부 덮개", "■ 1번 일지 작성 불가\n이유: 정리정돈"):
+            joined = "\n".join(split_reply(text))
+            for line in text.replace("■ 1번 ", "").splitlines():
+                self.assertIn(line, joined)
+
+    def test_long_replies_stay_inside_the_limit(self):
         body = "\n".join(f"{index}. 항목" for index in range(900))
         chunks = split_reply(f"```\n{body}\n```")
         self.assertGreater(len(chunks), 1)
-        self.assertTrue(all(len(c) <= 2000 and c.startswith("```\n") and c.endswith("\n```") for c in chunks))
-        self.assertEqual("\n".join(plain_text(c) for c in chunks), body)
+        self.assertEqual("\n".join(copy_parts(c)[0] for c in chunks), body)
         self.assertEqual("".join(split_reply("가" * 5000)), "가" * 5000)
+        many = split_reply("\n\n".join(ENTRY.replace("7F", "7F " + "가" * 300) for _ in range(12)))
+        self.assertEqual(sum(len(copy_parts(c)) for c in many), 12)
+        self.assertTrue(all(len(c) <= 2000 for c in chunks + many))
 
     def test_review_removes_phone_numbers_and_flags_rule_breaks(self):
         self.assertEqual(review_output(REPLY), REPLY)
@@ -180,7 +200,7 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_sent_through_the_real_sdk(self):
         await self.serve_api(200, self.api_reply(REPLY))
         chunks = await self.assistant.answer(make_message("P4L 7F 메모"))
-        self.assertEqual(chunks[0], ENTRY)
+        self.assertEqual(chunks[0], ENTRY_VIEW)
         headers, body = self.requests[0]
         self.assertEqual(body["model"], safety.MODEL)
         self.assertEqual(body["fallbacks"], "default")
@@ -230,8 +250,8 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         message = make_message("메모")
         await client.handle_safety_dm(message)
         views = [call.kwargs["view"] for call in message.channel.send.await_args_list]
-        self.assertIsNone(views[0])
-        self.assertEqual([i.label for i in views[1].children], ["복사용으로 받기"])
+        for view in views[:2]:
+            self.assertEqual([i.label for i in view.children], ["복사용으로 받기"])
         self.assertEqual([i.label for i in views[2].children], ["오늘 기록 초기화"])
 
         for error, text in ((SafetyError("키 없음"), "키 없음"), (ValueError("secret"), "오류가 났습니다")):
@@ -251,6 +271,9 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         )
         await view.copy_plain.callback(interaction)
         self.assertNotIn("```", interaction.response.send_message.await_args.args[0])
+        interaction.message.content = f"{ENTRY_VIEW}\n\n{ENTRY_VIEW}"
+        await view.copy_plain.callback(interaction)
+        interaction.followup.send.assert_awaited_once()
         await view.reset_day.callback(interaction)
         client.safety.reset.assert_awaited_once_with(1)
 

@@ -121,7 +121,21 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 - "[캡처 N장]"은 앞에서 보낸 이미지가 있던 자리다. 다시 봐야 하는데 이미지가 없으면 다시 보내 달라고 한다.
 - 한 건마다 일지 문구를 먼저 쓰고 바로 아래에 그 건의 카톡 양식을 쓴다.
 - MMDD는 아래에 주어지는 오늘 날짜로 채운다. 사용자가 다른 날짜를 말하면 그 날짜를 쓴다.
-- 카톡 양식 말고는 코드블록, 표, 굵은 글씨, 제목 기호를 쓰지 않는다."""
+- 카톡 양식 말고는 코드블록, 표, 굵은 글씨, 제목 기호를 쓰지 않는다.
+- 건 제목 줄 끝에는 무엇에 대한 건인지 15자 안팎의 짧은 제목을 붙인다. 예: ■ 1번 (현장 부적합 사항) 보관함 스토퍼
+- 확인사항이 여러 개면 "⚠ 확인사항:" 다음 줄부터 "- 1번: 내용"처럼 한 줄에 하나씩 쓴다.
+
+# 9. 사용자가 원하는 문체
+아래는 사용자가 직접 쓴 문구다. 이 말투와 문장 구조를 따른다. 조치결과의 끝맺음은 3장과 7장의 "지도·조언 실시" 대신 "지도 및 조언"으로 쓴다. 예시 속 위치, 업체, 수량, 조치 대상을 다른 건에 가져다 쓰지 않는다.
+
+점검내용: P4L 7F F/56열 복합판넬 모서리 보양 미실시로 인한 충돌 위험 확인
+조치결과: CHENC 관리자에게 복합판넬 모서리 보양 미실시에 따른 충돌 시 부상 위험성 및 보양재 설치 방법에 대해 지도 및 조언
+
+점검내용: P4L 7F F/56열 보관함 고정용 스토퍼 4EA 미체결로 인한 전도 위험 확인
+조치결과: CHENC 관리자에게 보관함 스토퍼 4EA 미체결에 따른 전도 위험성 및 스토퍼 체결 방법에 대해 지도 및 조언
+
+점검내용: P4L 6F F/22열 PVC 용접 작업 시 말비계 발판 밟음 시 단부 10CM 이격거리 미조치로 인한 추락 위험 확인
+조치결과: 한국D 관리자에게 말비계 발판 밟음 시 단부 10CM 이격거리 미조치에 따른 추락 위험성 및 이격거리 확보 방법에 대해 지도 및 조언"""
 
 
 class SafetyError(Exception):
@@ -132,45 +146,100 @@ def today_kst() -> datetime:
     return datetime.now(KST)
 
 
+def split_long(body: str, limit: int) -> list[str]:
+    parts = []
+    while len(body) > limit:
+        cut = body.rfind("\n", 1, limit)
+        cut = cut if cut > 0 else limit
+        parts.append(body[:cut])
+        body = body[cut:].lstrip("\n")
+    return [*parts, body] if body else parts
+
+
+def format_entry(lines: list[str]) -> str:
+    """Render one log entry as a heading with one bullet per field."""
+    heading = re.match(r"■\s*(\d+)번\s*(?:\(([^)]*)\))?\s*(.*)", lines[0])
+    if not heading:
+        return "\n".join(lines).strip()
+    number, kind, title = heading.groups()
+    result = [f"### {number}. {title or kind or '점검 사항'}"]
+    if kind and title:
+        result.append(f"-# {kind}")
+    for line in lines[1:]:
+        field = re.match(r"\s*[-*]?\s*(점검내용|재해유형|협력사명|조치결과(?:\s*\(초안\))?)\s*:\s*(.*)", line)
+        if field:
+            result.append(f"* **{field.group(1)}**: {field.group(2)}")
+        elif line.strip():
+            result.append(line)
+    return "\n".join(result)
+
+
 def split_reply(text: str) -> list[str]:
-    """Split so each entry and each KakaoTalk form is its own message, easy to copy on a phone."""
-    sections: list[list[str]] = [[]]
+    """Lay out a reply for a phone: all log entries together, then each form, then the questions."""
+    entries: list[list[str]] = []
+    forms: list[tuple[str, list[str]]] = []
+    notes: list[str] = []
+    checks: list[str] = []
+    target = notes
+    before_code = notes
+    number = ""
     in_code = False
     for line in text.strip().splitlines():
-        fence = line.lstrip().startswith("```")
-        starts_section = not in_code and (
-            fence or line.startswith("■") or line.startswith("⚠")
-            or (line.startswith("📋") and not any(item.startswith("⚠") for item in sections[-1]))
-        )
-        if starts_section and sections[-1]:
-            sections.append([])
-        sections[-1].append(line)
-        if fence:
-            if in_code:
-                sections.append([])
+        if line.lstrip().startswith("```"):
             in_code = not in_code
+            if in_code:
+                before_code = target
+                forms.append((number, []))
+                target = forms[-1][1]
+            else:
+                target = before_code
+            continue
+        if not in_code:
+            heading = re.match(r"■\s*(\d+)번", line)
+            if line.startswith("■"):
+                number = heading.group(1) if heading else ""
+                entries.append([])
+                target = entries[-1]
+            elif line.startswith(("⚠", "📋")):
+                target = checks
+        target.append(line)
 
     chunks = []
-    for lines in sections:
-        body = "\n".join(lines).strip()
-        if not body:
-            continue
-        code = body.startswith("```")
-        if code:
-            body = re.sub(r"^```[^\n]*\n?|\n?```\s*$", "", body)
-        while body:
-            if len(body) <= MAX_CHUNK:
-                part, body = body, ""
-            else:
-                cut = body.rfind("\n", 1, MAX_CHUNK)
-                cut = cut if cut > 0 else MAX_CHUNK
-                part, body = body[:cut], body[cut:].lstrip("\n")
-            chunks.append(f"```\n{part}\n```" if code else part)
+    page = ""
+    for entry in map(format_entry, entries):
+        if page and len(page) + len(entry) + 2 > MAX_CHUNK:
+            chunks.extend(split_long(page, MAX_CHUNK))
+            page = ""
+        page = f"{page}\n\n{entry}" if page else entry
+    chunks.extend(split_long(page, MAX_CHUNK))
+    chunks.extend(split_long("\n".join(notes).strip(), MAX_CHUNK))
+    for form_number, lines in forms:
+        label = f"📨 **{form_number}번 카톡 양식**" if form_number else "📨 **카톡 양식**"
+        for part in split_long("\n".join(lines).strip("\n"), MAX_CHUNK - 50):
+            chunks.append(f"{label}\n```\n{part}\n```")
+    check_text = re.sub(r"(?m)^⚠ (확인사항|자동 검사):", r"⚠ **\1**:", "\n".join(checks).strip())
+    chunks.extend(split_long(check_text, MAX_CHUNK))
     return chunks
 
 
-def plain_text(content: str) -> str:
-    return re.sub(r"^```[^\n]*\n|\n```$", "", content.strip())
+def is_copyable(chunk: str) -> bool:
+    return "```" in chunk or chunk.startswith("### ")
+
+
+def copy_parts(content: str) -> list[str]:
+    """Plain text to paste elsewhere: the bare form, or one part per log entry."""
+    form = re.search(r"```[^\n]*\n(.*?)\n?```", content, re.DOTALL)
+    if form:
+        return [form.group(1)]
+    parts = []
+    for entry in re.split(r"(?m)^(?=### )", content):
+        lines = [
+            re.sub(r"^\* \*\*(.+?)\*\*: ", r"\1: ", line)
+            for line in entry.strip().splitlines() if not line.startswith(("### ", "-# "))
+        ]
+        if any(lines):
+            parts.append("\n".join(lines).strip())
+    return parts or [content]
 
 
 def review_output(text: str) -> str:
@@ -408,7 +477,7 @@ class SafetyAssistant:
 
 
 class SafetyReplyView(discord.ui.View):
-    """Persistent buttons. A copy button is added only to messages holding a KakaoTalk form."""
+    """Persistent buttons. A copy button is added only to log entries and KakaoTalk forms."""
 
     def __init__(self, bot, copy: bool = True, reset: bool = True):
         super().__init__(timeout=None)
@@ -420,10 +489,11 @@ class SafetyReplyView(discord.ui.View):
 
     @discord.ui.button(label="복사용으로 받기", emoji="📋", custom_id="safety:v1:copy")
     async def copy_plain(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(
-            plain_text(interaction.message.content),
-            suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none(),
-        )
+        parts = copy_parts(interaction.message.content)
+        options = {"suppress_embeds": True, "allowed_mentions": discord.AllowedMentions.none()}
+        await interaction.response.send_message(parts[0], **options)
+        for part in parts[1:]:
+            await interaction.followup.send(part, **options)
 
     @discord.ui.button(label="오늘 기록 초기화", emoji="🔄", custom_id="safety:v1:reset")
     async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -436,7 +506,7 @@ GUIDE = (
     "**안전감시단 도우미 사용법**\n"
     "봇에게 **DM으로** 아래처럼 보내면 됩니다.\n"
     "- **메모**: `P4L 7F F56 OO이엔지 대차 모서리 보양 터짐, 작업자한테 말함`\n"
-    "  → 일지 문구 + 카톡 양식. 여러 건은 한 줄에 한 건씩.\n"
+    "  → 일지 문구 + 카톡 양식. 여러 건은 한 줄에 한 건씩.\n  복사할 때는 **복사용으로 받기**를 누르면 기호 없이 건별로 옵니다.\n"
     "- **카톡 양식 글이나 캡처** → 일지 문구\n"
     "- **추천 + 위치나 작업**: `추천 고소작업대` → 점검 항목 5개\n"
     "- **수정**: `1번 위치 8F로 바꿔줘` → 바뀐 건만 다시\n\n"

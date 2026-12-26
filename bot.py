@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from safety import GUIDE, SafetyAssistant, SafetyError, SafetyReplyView  # noqa: E402  (.env를 먼저 읽어야 함)
+from safety import GUIDE, SafetyAssistant, SafetyError, SafetyReplyView, is_copyable  # noqa: E402  (.env를 먼저 읽어야 함)
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -1476,8 +1476,8 @@ class ShuffleBot(commands.Bot):
             await message.reply("⚠️ 처리 중 오류가 났습니다. 다시 보내 주세요.", mention_author=False)
             return
         for index, chunk in enumerate(chunks, start=1):
-            has_form, last = chunk.startswith("```"), index == len(chunks)
-            view = SafetyReplyView(self, copy=has_form, reset=last) if has_form or last else None
+            copy, last = is_copyable(chunk), index == len(chunks)
+            view = SafetyReplyView(self, copy=copy, reset=last) if copy or last else None
             await message.channel.send(
                 chunk, view=view, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
             )
