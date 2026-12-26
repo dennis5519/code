@@ -1,3 +1,4 @@
+import io
 import os
 import unittest
 from contextlib import asynccontextmanager
@@ -691,7 +692,6 @@ class WorkflowTests(ProgressBase):
             self.assertTrue(SearchView(client, 1, words).to_components())
 
     async def test_excel_file_and_friday_backup(self):
-        import io
 
         from openpyxl import load_workbook
 
@@ -940,6 +940,62 @@ class BackupTests(BackupBase):
         message.channel, dm.typing = dm, typing
         await second.handle_safety_dm(message)
         self.assertEqual(seen, [2])
+
+
+class OtherKindTests(ProgressBase):
+    async def test_other_findings_are_kept_apart(self):
+        other = ENTRY.replace("1번 (현장 부적합 사항) 대차 보양", "1번 (기타점검) 그라인더 커버").replace("7F", "9F")
+        main = ENTRY.replace("1번", "2번")
+        form = "```\n[부적합 현황공유] {}\n```"
+        chunks = await self.send(self.at(21), f"{other}\n\n{form.format('기타')}\n\n{main}\n\n{form.format('본건')}")
+        self.assertTrue(chunks[0].startswith("### 2. 대차 보양\n-# 현장 부적합"))
+        self.assertNotIn("그라인더", chunks[0])
+        self.assertTrue(chunks[1].startswith("### 1. 그라인더 커버\n-# 📦 기타점검"))
+        self.assertTrue(all(map(safety.is_copyable, chunks[:4])))
+        self.assertTrue(copy_parts(chunks[1])[0].startswith("점검내용: 9F"))
+        self.assertIn("본건", chunks[2])
+        self.assertIn("기타", chunks[3])
+        self.assertIn("1번은 기타점검이라 3건에 안 들어갑니다. 현장 부적합이 2건 더 필요합니다.", chunks[-1])
+        self.assertIn("오늘 1/3건", chunks[-1])
+
+        client = SimpleNamespace(safety=self.assistant)
+        view = JournalDayView(client, 1, "2026-12-21")
+        self.assertTrue(view.to_components())
+        texts = [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+        self.assertIn("현장 부적합 **1**건", texts[0])
+        self.assertTrue(any(t.startswith("### 📦 기타점검 1건") for t in texts))
+        for action, included, excluded in (("all", "7F", "9F"), ("each", "7F", "9F"), ("other", "9F", "7F")):
+            interaction = make_interaction(self.assistant)
+            await JournalButton(action, "2026-12-21").callback(interaction)
+            sent = "\n".join(call.args[0] for call in interaction.followup.send.await_args_list)
+            self.assertIn(included, sent)
+            self.assertNotIn(excluded, sent)
+
+        data = safety.pdf_data(self.assistant.all_entries(1), "전체")
+        self.assertEqual([len(day["entries"]) for day in data["days"]], [1, 1])
+        self.assertTrue(data["days"][-1]["label"].startswith("기타점검"))
+        self.assertTrue((await safety.render_pdf(data)).startswith(b"%PDF"))
+        from openpyxl import load_workbook
+        book = load_workbook(io.BytesIO(self.assistant.workbook(1, self.at(21)).fp.read()))
+        self.assertEqual([(sheet.title, sheet.max_row) for sheet in book], [("이번 주", 2), ("전체", 2), ("기타점검", 2)])
+
+    async def test_day_with_only_other_findings_and_a_full_day(self):
+        other = ENTRY.replace("현장 부적합 사항", "기타점검")
+        await self.send(self.at(21), other)
+        client = SimpleNamespace(safety=self.assistant)
+        view = JournalDayView(client, 1, "2026-12-21")
+        self.assertTrue(view.to_components())
+        actions = {i.action for i in view.walk_children() if isinstance(i, JournalButton)}
+        self.assertEqual(actions, {"pdf", "list", "delete", "other"})
+        long = "가" * 400
+        many = "\n\n".join(
+            ENTRY.replace("1번", f"{n}번").replace("7F", f"{n}F {long}").replace("현장 부적합 사항", kind)
+            for n, kind in enumerate(["현장 부적합 사항"] * 10 + ["기타점검"] * 7, 1)
+        )
+        await self.send(self.at(22), many)
+        view = JournalDayView(client, 1, "2026-12-22")
+        self.assertLess(sum(len(i.content) for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)), 4000)
+        self.assertLessEqual(view.total_children_count, 40)
 
 
 class MemberTests(BackupBase):

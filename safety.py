@@ -181,6 +181,8 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 - 사용자가 건을 지우라고 하면 "■ 2번 삭제"처럼 한 줄로 쓴다.
 - 입력 뒤에 "[참고]"로 시작하는 부분은 봇이 붙인 정보다. 결과에 옮겨 쓰지 않는다.
 - "[참고] 이번 주 재해유형"이 있으면 추천할 때 많이 나온 유형은 뒤로 미루고 다른 유형을 먼저 추천한다.
+- 추천은 현장 부적합 건수에 들어가는 것만 한다. 전동공구 등 공도구, 비계처럼 기타점검으로 빠지는 항목과 4장의 금지 항목은 추천하지 않는다.
+- 분류는 4장의 기준대로만 한다. 건수를 채우려고 기타점검을 현장 부적합으로 바꾸지 않는다.
 
 # 12. 고정 끝맺음과 전문 용어 (앞 장과 다르면 이 장을 따른다)
 - 점검내용은 반드시 "확인"으로 끝낸다. 조치결과는 반드시 "지도 및 조언"으로 끝낸다. 뒤에 "실시", 마침표, 다른 말을 붙이지 않는다. 기타점검과 초안도 같다.
@@ -205,7 +207,7 @@ DAILY_THEMES = (
     ("추락", (
         ("추락", "개구부 덮개가 고정돼 있고 추락주의 표시가 있는지"),
         ("추락", "단부 안전난간이 빠지거나 흔들리지 않는지"),
-        ("추락", "말비계 작업 위치가 단부에서 충분히 떨어져 있는지"),
+        ("추락", "샤프트와 피트 주변에 출입 통제가 돼 있는지"),
         ("추락", "이동식 사다리에 전도방지 장치가 있는지"),
         ("추락", "고소작업대 난간과 출입문이 닫혀 있는지"),
         ("전도", "통로 바닥에 단차나 걸릴 것이 없는지"),
@@ -530,11 +532,11 @@ def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
     main = sum(row["kind"] == MAIN_KIND for entries in days.values() for row in entries)
     other = sum(map(len, days.values())) - main
     summary = f"현장 부적합 {main}건" + (f" · 기타점검 {other}건" if other else "")
-    result = []
+    result, others = [], []
     for day in sorted(days, reverse=newest_first):
         entries = []
         for row in days[day]:
-            tags = [OTHER_KIND] if row["kind"] == OTHER_KIND else []
+            tags = [day_label(day)] if row["kind"] == OTHER_KIND else []
             tags += ["개선 확인"] if row["improved"] else []
             tags += ["조치 초안"] if row["draft"] else []
             fields = [
@@ -542,10 +544,13 @@ def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
                 ("재해유형 · 협력사명", f"{row['hazard']} · {row['contractor'] or '-'}"),
                 ("조치결과", row["action"]),
             ]
-            entries.append({
+            (others if row["kind"] == OTHER_KIND else entries).append({
                 "number": row["number"], "title": row["title"] or row["hazard"], "tags": tags, "fields": fields,
             })
-        result.append({"label": f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]})  {len(entries)}건", "entries": entries})
+        if entries:
+            result.append({"label": f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]})  {len(entries)}건", "entries": entries})
+    if others:
+        result.append({"label": f"{OTHER_KIND} (건수에서 제외)  {len(others)}건", "entries": others})
     return {"title": title, "summary": summary, "days": result}
 
 
@@ -580,11 +585,14 @@ def build_workbook(rows: list, now: datetime) -> bytes:
                ("재해유형", 14), ("협력사명", 16), ("조치결과", 60), ("개선 확인", 11), ("비고", 16))
     workbook = Workbook()
     workbook.remove(workbook.active)
-    for title, start in (("이번 주", week_start(now)), ("전체", "")):
+    sheets = [("이번 주", week_start(now), MAIN_KIND), ("전체", "", MAIN_KIND)]
+    if any(row["kind"] == OTHER_KIND for row in rows):
+        sheets.append((OTHER_KIND, "", OTHER_KIND))
+    for title, start, kind in sheets:
         sheet = workbook.create_sheet(title)
         sheet.append([name for name, _ in columns])
         for row in rows:
-            if row["day"] < start or row["duplicate_of"] is not None:
+            if row["day"] < start or row["kind"] != kind or row["duplicate_of"] is not None:
                 continue
             sheet.append([
                 row["day"], "월화수목금토일"[date.fromisoformat(row["day"]).weekday()], row["number"], row["kind"],
@@ -619,14 +627,11 @@ def entry_text(row) -> str:
     )
 
 
-def journal_text(day: str, rows) -> str:
-    """The whole day as one plain document, without duplicates."""
-    parts = [f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]}) 안전점검일지"]
-    for kind in (MAIN_KIND, OTHER_KIND):
-        kept = [row for row in rows if row["kind"] == kind and row["duplicate_of"] is None]
-        if kept:
-            parts.append(f"[{kind}]")
-            parts += [f"{i}. {row['title'] or row['hazard']}\n{entry_text(row)}" for i, row in enumerate(kept, 1)]
+def journal_text(day: str, rows, kind: str = MAIN_KIND) -> str:
+    """One kind of finding of a day as one plain document, without duplicates."""
+    kept = [row for row in rows if row["kind"] == kind and row["duplicate_of"] is None]
+    parts = [f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]}) 안전점검일지", f"[{kind}]"]
+    parts += [f"{i}. {row['title'] or row['hazard']}\n{entry_text(row)}" for i, row in enumerate(kept, 1)]
     return "\n\n".join(parts)
 
 
@@ -655,7 +660,9 @@ def format_entry(lines: list[str]) -> str:
         return "\n".join(lines).strip()
     number, kind, title = heading.groups()
     result = [f"### {number}. {title or kind or '점검 사항'}"]
-    if kind and title:
+    if OTHER_KIND in (kind or ""):
+        result.append(f"-# 📦 {OTHER_KIND} · {DAILY_GOAL}건에 안 들어갑니다")
+    elif kind and title:
         result.append(f"-# {kind}")
     for line in lines[1:]:
         field = re.match(r"\s*[-*]?\s*(점검내용|재해유형|협력사명|조치결과(?:\s*\(초안\))?)\s*:\s*(.*)", line)
@@ -667,7 +674,10 @@ def format_entry(lines: list[str]) -> str:
 
 
 def split_reply(text: str) -> list[str]:
-    """Lay out a reply for a phone: all log entries together, then each form, advice and questions."""
+    """Lay out a reply for a phone: log entries, then each form, advice and questions.
+
+    Findings that do not count toward the goal come in their own message after the ones that do.
+    """
     entries: list[list[str]] = []
     forms: list[tuple[str, list[str]]] = []
     notes: list[str] = []
@@ -703,13 +713,17 @@ def split_reply(text: str) -> list[str]:
         target.append(line)
 
     chunks = []
-    page = ""
-    for entry in map(format_entry, entries):
-        if page and len(page) + len(entry) + 2 > MAX_CHUNK:
-            chunks.extend(split_long(page, MAX_CHUNK))
-            page = ""
-        page = f"{page}\n\n{entry}" if page else entry
-    chunks.extend(split_long(page, MAX_CHUNK))
+    others = [entry for entry in entries if re.match(rf"■[^(\n]*\([^)]*{OTHER_KIND}", entry[0])]
+    other_numbers = {re.search(r"\d+", entry[0]).group() for entry in others if re.search(r"\d+", entry[0])}
+    forms.sort(key=lambda form: form[0] in other_numbers)
+    for group in ([entry for entry in entries if entry not in others], others):
+        page = ""
+        for entry in map(format_entry, group):
+            if page and len(page) + len(entry) + 2 > MAX_CHUNK:
+                chunks.extend(split_long(page, MAX_CHUNK))
+                page = ""
+            page = f"{page}\n\n{entry}" if page else entry
+        chunks.extend(split_long(page, MAX_CHUNK))
     chunks.extend(split_long("\n".join(notes).strip(), MAX_CHUNK))
     for form_number, lines in forms:
         label = f"📨 **{form_number}번 카톡 양식**" if form_number else "📨 **카톡 양식**"
@@ -1564,6 +1578,13 @@ class SafetyAssistant:
     def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
         """Save the entries of an answer and return everything the code noticed about them."""
         notes = self.save_entries(user_id, day, answer)
+        others = [number for number, entry in parse_entries(answer).items() if entry and entry["kind"] == OTHER_KIND]
+        if others:
+            left = DAILY_GOAL - self.counts(user_id, datetime.fromisoformat(day).replace(tzinfo=KST))[0]
+            notes.append(
+                f"{', '.join(f'{number}번' for number in others)}은 {OTHER_KIND}이라 {DAILY_GOAL}건에 안 들어갑니다."
+                + (f" 현장 부적합이 {left}건 더 필요합니다." if left > 0 else "")
+            )
         names = names_in(f"{question}\n{answer}")
         for number, entry in parse_entries(answer).items():
             if entry:
@@ -2245,13 +2266,14 @@ class JournalDaySelect(discord.ui.Select):
 
 class JournalButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"safety:v1:journal:(?P<action>all|each|pdf|delete|list):(?P<day>\d{4}-\d{2}-\d{2})",
+    template=r"safety:v1:journal:(?P<action>all|each|pdf|delete|list|other):(?P<day>\d{4}-\d{2}-\d{2})",
 ):
     LABELS = {
         "all": ("한 번에 복사", "📋", discord.ButtonStyle.primary),
         "each": ("건별로 복사", "📄", discord.ButtonStyle.secondary),
         "pdf": ("PDF", "📄", discord.ButtonStyle.secondary),
         "list": ("날짜 목록", "📒", discord.ButtonStyle.secondary),
+        "other": ("기타점검 복사", "📦", discord.ButtonStyle.secondary),
         "delete": ("이 날짜 삭제", "🗑️", discord.ButtonStyle.secondary),
     }
 
@@ -2289,10 +2311,12 @@ class JournalButton(
 
         await interaction.response.defer(ephemeral=interaction.guild_id is not None, thinking=True)
         rows = [row for row in bot.safety.day_entries(user_id, self.day) if row["duplicate_of"] is None]
+        kind = OTHER_KIND if self.action == "other" else MAIN_KIND
+        rows = [row for row in rows if row["kind"] == kind]
         if not rows:
-            parts = ["이 날짜에는 저장된 업무일지가 없습니다."]
-        elif self.action == "all":
-            parts = split_long(journal_text(self.day, rows), MAX_CHUNK)
+            parts = [f"이 날짜에는 저장된 {kind}이 없습니다."]
+        elif self.action in ("all", "other"):
+            parts = split_long(journal_text(self.day, rows, kind), MAX_CHUNK)
         else:
             parts = [part for row in rows for part in split_long(entry_text(row), MAX_CHUNK)]
         for part in parts:
@@ -2356,18 +2380,16 @@ class JournalDayView(discord.ui.LayoutView):
         text = discord.ui.TextDisplay
         rows = bot.safety.day_entries(user_id, day)
         kept = [row for row in rows if row["duplicate_of"] is None]
-        main = sum(row["kind"] == MAIN_KIND for row in kept)
+        others = [row for row in kept if row["kind"] == OTHER_KIND]
+        main = len(kept) - len(others)
         summary = f"현장 부적합 **{main}**건"
-        if len(kept) > main:
-            summary += f" · 기타점검 **{len(kept) - main}**건"
         children = [text(f"# 📒 {day_label(day)} 업무일지\n{progress_bar(main, DAILY_GOAL)}　{summary}")]
         size, hidden = 0, 0
         for row in kept:
+            if row["kind"] == OTHER_KIND:
+                continue
             body = re.sub(r"(?m)^(점검내용|재해유형|협력사명|조치결과(?:\(초안\))?): ", r"* **\1**: ", entry_text(row))
-            tags = [OTHER_KIND] if row["kind"] == OTHER_KIND else []
-            if row["improved"]:
-                tags.append("✅ 개선 확인")
-            tag = f"\n-# {' · '.join(tags)}" if tags else ""
+            tag = "\n-# ✅ 개선 확인" if row["improved"] else ""
             card = f"### {row['number']}. {row['title'] or row['hazard']}{tag}\n{body}"
             if size + len(card) > 3300 or len(children) > 18:
                 hidden += 1
@@ -2382,13 +2404,24 @@ class JournalDayView(discord.ui.LayoutView):
         if len(rows) > len(kept):
             pairs = ", ".join(f"{r['number']}번(={r['duplicate_of']}번)" for r in rows if r["duplicate_of"] is not None)
             footer.append(f"-# ♻️ 중복 제외: {pairs}"[:300])
-        if any(row["draft"] for row in kept):
+        if main and any(row["draft"] for row in kept if row["kind"] == MAIN_KIND):
             footer.append("-# ⚠ 초안은 실제로 한 조치인지 확인한 뒤 쓰세요.")
         children.append(discord.ui.Separator())
         if footer:
             children.append(text("\n".join(footer)))
-        actions = ("all", "each", "pdf", "list", "delete") if kept else ("list",)
+        actions = ("all", "each") if main else ()
+        actions += ("pdf", "list", "delete") if kept else ("list",)
         children.append(discord.ui.ActionRow(*(JournalButton(action, day) for action in actions)))
+        if others:
+            lines = [f"**{row['number']}. {row['title'] or row['hazard']}**\n-# {row['inspection'][:80]}" for row in others[:5]]
+            if len(others) > 5:
+                lines.append(f"-# 외 {len(others) - 5}건")
+            children += [
+                discord.ui.Separator(),
+                text(f"### 📦 {OTHER_KIND} {len(others)}건 · {DAILY_GOAL}건에 안 들어감\n" + "\n".join(lines)),
+                discord.ui.ActionRow(JournalButton("other", day)),
+                discord.ui.Separator(),
+            ]
         if rows:
             children.append(discord.ui.ActionRow(EntryEditSelect(bot, rows)))
         days = bot.safety.journal_days(user_id)
