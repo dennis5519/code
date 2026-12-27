@@ -2,7 +2,7 @@
 
 공개 Telegram 미리보기(`https://t.me/s/<TG_CHANNEL>`)를 폴링해 8자리 보너스 코드를 추출하고,
 SQLite에 기록한 뒤 Discord 고정 패널(Components V2)과 DM으로 알리는 단일 프로세스 봇.
-UI 문구, 로그, 문서는 한국어. 설치법, 환경변수, 명령어 목록은 README.md 참고.
+UI 문구, 로그, 문서는 한국어. 설치법은 README.md 참고. README에는 사용자 요청으로 코드 알림 기능을 적지 않는다(환경변수는 `.env.example`).
 
 ## 명령
 

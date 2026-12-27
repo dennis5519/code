@@ -34,9 +34,6 @@
 - 사용할 대원 추가와 삭제
 - AI 모델 선택과 이번 달 예상 비용 확인
 
-### 🎁 코드 알림 (기본 꺼짐)
-- 공개 Telegram 채널의 새 보너스 코드를 Discord 패널, 역할 알림, DM으로 전달
-
 ## 💬 사용법
 
 봇에게 DM으로 보냅니다.
@@ -53,8 +50,6 @@
 | `연습` | 연습용 예시 |
 
 슬래시 명령어: `/안전일지`(사용법), `/업무일지`(일지 보기), `/도움말`(관리자용 안내)
-
-코드 알림을 켜면 관리자용 명령어가 더 나타납니다: `/코드알림`, `/채널설정`, `/알림역할`, `/패널`, `/기록`, `/기록동기화`, `/상태`, `/코드등록`, `/일시정지`, `/재개`, `/테스트`
 
 ## 🔒 개인정보
 
@@ -73,11 +68,9 @@
 3. OAuth2의 **URL Generator**에서 `bot` 범위를 선택하고 다음 권한을 지정합니다.
    - 채널 보기 (View Channels)
    - 메시지 보내기 (Send Messages)
-   - 메시지 기록 보기 (Read Message History; 불확실한 재전송 결과의 nonce 중복 확인에 필요)
+   - 메시지 기록 보기 (Read Message History)
    - 임베드 링크 (Embed Links)
-   - 역할 관리 (Manage Roles; `/알림역할`에서 역할 생성과 역할 토글에 필요)
-   - 역할 멘션 허용: 코드 알림 역할의 **Allow anyone to @mention this role** 설정을 켭니다. 봇 메시지는 설정된 알림 역할만 멘션하도록 제한됩니다.
-4. 생성된 URL로 봇을 서버에 초대합니다. 봇의 역할은 알림 역할보다 위에 있어야 역할을 부여/제거할 수 있습니다.
+4. 생성된 URL로 봇을 서버에 초대합니다.
 
 ### 설치 및 실행
 
@@ -102,15 +95,10 @@ python bot.py
 
 - `DISCORD_TOKEN`: Discord Bot 토큰 (필수)
 - `ADMIN_IDS`: 추가 관리자 사용자 ID 목록 (쉼표 구분, 서버 관리자 권한도 인정)
-- `TG_CHANNEL`: 감시할 공개 Telegram 채널명 (`@` 없이, 기본 `shuffleboost`)
-- `POLL_INTERVAL_SECONDS`: 조회 간격 초 (기본 10, 최소 10)
-- `BACKFILL_MAX_PAGES`: 시작 시 백필 페이지 수 (기본 10)
-- `POLL_CATCHUP_MAX_PAGES`: 중단 후 새 글 따라잡기 최대 페이지 수 (기본 20)
 - `DATABASE_PATH`: SQLite 파일 경로 (기본 `shufflebot.sqlite3`)
 - `ANTHROPIC_API_KEY`: 안전감시단 도우미가 쓰는 Claude API 키 (없으면 이 기능만 꺼짐)
 - `SAFETY_USER_IDS`: 도우미를 쓸 사용자 ID 목록 (쉼표 구분. `ADMIN_IDS`와 서버 소유자는 항상 가능)
 - `SAFETY_DAILY_LIMIT`: 한 사람이 하루에 보낼 수 있는 횟수 (기본 60)
-- `PANEL_IMAGE_URL`: 패널 상단에 표시할 배너 이미지 주소 (선택, 비우면 표시 안 함)
 - `STREAM_STATUS_TEXT`, `STREAM_STATUS_URL`: Discord 상태 문구와 눌렀을 때 열 주소 (선택)
 
 ### 테스트
