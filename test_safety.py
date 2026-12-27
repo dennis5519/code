@@ -15,6 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import safety
+import safety_scan
 from bot import Database, ShuffleBot, bot as discord_bot, on_message
 from safety import (
     KST, ConfirmView, EntryEditModal, EntryEditSelect, FormFillModal, ImproveSelect, ImproveView, JournalButton,
@@ -1168,8 +1169,8 @@ class ScanTests(FakeApi, ProgressBase):
         env.start()
         self.addCleanup(env.stop)
 
-    def scan(self, text):
-        return safety.scan_text(text, self.TODAY, safety.PRACTICE_MARK)
+    def scan(self, text, site=""):
+        return safety.scan_text(text, self.TODAY, safety.PRACTICE_MARK, site)
 
     def view(self, scan):
         self.client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: True)
@@ -1198,7 +1199,7 @@ class ScanTests(FakeApi, ProgressBase):
         for private in ("김반장", "홍길동", "5678", "스토퍼"):
             self.assertNotIn(private, rest)
         self.assertIn("|7F 개구부 덮개 없음", rest)
-        self.assertEqual([row[1] for row in scan.parts[0]][1], date(2026, 12, 19))
+        self.assertEqual([row.day for row in scan.parts[0]][1], date(2026, 12, 19))
         self.assertEqual(self.scan(f"{safety.PRACTICE_MARK} 예시\n{SCAN_FORM}\n{safety.PRACTICE_MARK}").parts, [])
 
     def test_encodings(self):
@@ -1215,8 +1216,8 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(len(scan.items), 190)
         self.assertTrue(all(len(safety.part_prompt(part)) < 60_000 for part in scan.parts))
-        self.assertEqual(sum("전달사항" in row[2] for part in scan.parts for row in part), 499 * 190)
-        self.assertEqual(sum(row[2].count("가") for part in scan.parts for row in part), 90_000)
+        self.assertEqual(sum("전달사항" in row.text for part in scan.parts for row in part), 499 * 190)
+        self.assertEqual(sum(row.text.count("가") for part in scan.parts for row in part), 90_000)
         self.assertLess(scan.dollars(safety.AI_MODELS["haiku"].prices), 1)
 
     async def test_only_long_files_are_scanned(self):
@@ -1225,16 +1226,16 @@ class ScanTests(FakeApi, ProgressBase):
 
         self.assertIsNone(await self.assistant.open_scan(message(b"memo")))
         self.assertIsNone(await self.assistant.open_scan(make_message("메모")))
-        long = (SCAN_FORM + "\n" + "글자입니다\n" * 3000).encode("cp949")
+        long = (SCAN_FORM + "\n" + "P4L 글자\n" * 3000).encode("cp949")
         self.assertEqual(len((await self.assistant.open_scan(message(long))).items), 1)
-        self.assertTrue(await self.assistant.open_scan(message(b"memo\n" * 99_999)))
+        self.assertTrue(await self.assistant.open_scan(message(b"P4L\n" * 99_999)))
         for bad in (message(b"memo\n" * 100_001), message(long, 10_000_001), message(long, extra=[make_attachment("a.png")])):
             with self.assertRaises(SafetyError):
                 await self.assistant.open_scan(bad)
 
     async def test_haiku_reads_the_rest_and_only_returns_lines(self):
         scan = self.scan("2026-12-18\n7F 개구부 덮개 없음\n점심 뭐 먹지\n8F 소화기 없음\n바로 비치함")
-        numbers = {body: number for number, _, body in scan.parts[0]}
+        numbers = {row.text: row.number for row in scan.parts[0]}
         a, b = numbers["7F 개구부 덮개 없음"], numbers["8F 소화기 없음"]
         reply = self.api_reply(f"{a}|개구부 덮개 없음\n{b}-{b + 1}|소화기 없음\n999|지어낸 것\n설명")
         await self.serve_api(200, reply)
@@ -1300,6 +1301,85 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertIn("23건", interaction.followup.send.await_args.args[0])
         await view.on_timeout()
         self.assertTrue(view.to_components())
+
+    async def test_only_the_site_is_kept(self):
+        for text in ("P4L 7F", "p4l", "P4-L 3열", "P4L7F", "(P4L)"):
+            self.assertTrue(safety_scan.site_pattern("P4L").search(text), text)
+        for text in ("P4 7F", "P5L", "SP4L", "P4LX"):
+            self.assertIsNone(safety_scan.site_pattern("P4L").search(text), text)
+        filler = "\n".join(f"전달사항 {index}" for index in range(50))
+        other = SCAN_FORM.replace("P4L", "P5")
+        scan = self.scan(f"{SCAN_FORM}\n\n{other}\n\n{filler}\nP4L 7F\n개구부 덮개 없음\n{filler}", "P4L")
+        self.assertEqual(len(scan.items), 1)
+        self.assertEqual(len(scan.parts[0]), 7)  # P4L 줄과 앞뒤 3줄
+        self.assertIn("개구부 덮개 없음", safety.part_prompt(scan.parts[0]))
+
+        self.assertIn("P4L", safety.scan_prompt("P4L"))
+        part = [safety_scan.Row(1, None, "P5 8F 난간 없음"), safety_scan.Row(2, None, "P4L 7F"), safety_scan.Row(3, None, "덮개 없음")]
+        found = safety.read_answer(part, "1|난간 없음\n2-3|덮개 없음\n3|덮개 없음", "P4L")
+        self.assertEqual([item.text for item in found], ["P4L 7F\n덮개 없음", "덮개 없음"])
+
+        self.assertEqual(self.assistant.site(1, "이거 정리해줘"), "P4L")
+        self.assertEqual(self.assistant.site(1, "p5"), "P5")
+        self.assertEqual((self.assistant.site(1, ""), self.assistant.site(2, "")), ("P5", "P4L"))
+        self.assertEqual(self.assistant.site(1, "전체"), "")
+        data = b"P5 memo\n" * 5000
+        with self.assertRaisesRegex(SafetyError, "P4L"):
+            await self.assistant.open_scan(make_message("", [make_attachment("m.txt", size=len(data), data=data)], user_id=2))
+
+    async def test_reading_stops_when_enough_is_found(self):
+        scan = self.scan("2026-12-18\n" + "7F 덮개 없음 전달\n" * 30_000)
+        total = len(scan.parts)
+
+        async def call(key, system, messages, effort):
+            numbers = [line.split("|")[0] for line in messages[0]["content"].splitlines()[:20]]
+            return "\n".join(f"{number}|덮개 없음 {number}" for number in numbers)
+
+        self.assistant.call = call
+        for row in (row for part in scan.parts for row in part):
+            row.text += f" {row.number}"
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assertEqual(await self.assistant.scan_rest(1, scan, AsyncMock()), "")
+        self.assertGreaterEqual(len(scan.items), 15)
+        self.assertLess(total - len(scan.parts), total)
+
+    async def test_batch_makes_fifteen_real_ones(self):
+        forms = [SCAN_FORM.replace("1218", f"12{day:02d}").replace("7F", f"{floor}F")
+                 for day in range(12, 19) for floor in range(1, 4)]
+        forms.append(SCAN_FORM.replace("보관함 스토퍼", "그라인더 덮개"))
+        forms.append(SCAN_FORM.replace("보관함 스토퍼 미체결", "정리정돈 미흡"))
+        text = "\n\n".join(forms)
+        scan = self.scan(text, "P4L")
+        numbers = iter(range(1, 1000))
+
+        async def ask(messages, now, key):
+            self.assertEqual(key, "haiku")
+            count = str(messages).count("[부적합 현황공유]")
+            return "\n\n".join(
+                ENTRY.replace("1번", f"{number}번").replace("7F", f"{number}F")
+                for number in (next(numbers) for _ in range(count))
+            )
+
+        self.assistant.ask = ask
+        view = self.view(scan)
+        interaction = make_interaction(self.assistant)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            self.assertEqual(sum(map(safety.is_countable, scan.items)), 21)
+            await view.make_batch(interaction)
+        rows = self.assistant.all_entries(1)
+        self.assertEqual(len(rows), 15)
+        self.assertEqual({row["day"] for row in rows}, {f"2026-12-{day}" for day in range(14, 19)})
+        self.assertIn("**15건**", view.notice)
+        self.assertEqual(sum(item.done for item in scan.items), 15)
+        self.assertIsInstance(interaction.followup.send.await_args.kwargs["view"], JournalView)
+
+        # 다른 사람 것이 섞여 있으면 만들지 않는다.
+        view = self.view(self.scan(f"{text}\n\n{SCAN_FORM.replace('홍길동', '이영희')}"))
+        interaction = make_interaction(self.assistant)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await view.make_batch(interaction)
+        self.assertIn("여러 사람", interaction.response.send_message.await_args.args[0])
+        self.assertEqual(len(self.assistant.all_entries(1)), 15)
 
     async def test_own_forms_first_and_lost_scans_answer(self):
         self.assistant.save_member(1, "홍길동")

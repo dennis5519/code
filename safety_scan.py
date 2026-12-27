@@ -13,16 +13,18 @@ PART_CHARS = 40_000
 LINE_CHARS = 500
 FORM_LINES = 40
 FOUND_LINES = 15
+NEAR_LINES = 3  # 현장 이름이 적힌 줄과 함께 읽을 앞뒤 줄
 
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?82[-.\s]?0?|0)1[016789][-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)")
 FORM_RE = re.compile(r"\[\s*부적합\s*현황\s*공유\s*\].*")
 # 카카오톡 대화 내보내기의 말머리: PC "[이름] [오전 9:12] ", 휴대폰 "2026년 12월 22일 오전 9:12, 이름 : "
 SENDER_RE = re.compile(
-    r"\[[^\[\]]{1,40}\] \[(?:오전|오후) \d{1,2}:\d{2}\] ?"
-    r"|\d{4}[년.]\s*\d{1,2}[월.]\s*\d{1,2}[일.]?\s*(?:오전|오후)\s*\d{1,2}:\d{2}(?:, [^:]{1,40} : ?)?"
+    r"\[([^\[\]]{1,40})\] \[(?:오전|오후) \d{1,2}:\d{2}\] ?"
+    r"|\d{4}[년.]\s*\d{1,2}[월.]\s*\d{1,2}[일.]?\s*(?:오전|오후)\s*\d{1,2}:\d{2}(?:, ([^:]{1,40}) : ?)?"
 )
 FULL_DATE_RE = re.compile(r"[-\s]*(\d{4})\s*[년.\-/]\s*(\d{1,2})\s*[월.\-/]\s*(\d{1,2})(?!\d)")
 SHORT_DATE_RE = re.compile(r"\W*(\d{1,2})(?:/|월\s*)(\d{1,2})일?\s*(?:\(?[월화수목금토일](?:요일)?\)?)?\W*")
+OTHER_SITE_RE = re.compile(r"(?<![A-Za-z0-9])P\d[A-Za-z]?(?![A-Za-z])", re.IGNORECASE)
 FOUND_RE = re.compile(r"\W*(\d+)(?:\s*[-~]\s*(\d+))?\s*\|\s*(.+)")
 
 SCAN_PROMPT = f"""건설현장 메모에서 안전 부적합을 적은 줄을 찾는다.
@@ -32,7 +34,15 @@ SCAN_PROMPT = f"""건설현장 메모에서 안전 부적합을 적은 줄을 �
 뺄 것: 인사, 일정, 공지, 교육 내용, 일반 안전수칙, 질문, 이미 끝난 잡담.
 
 한 건에 한 줄씩 `시작줄-끝줄|25자 이내 제목`으로만 답한다. 한 건은 {FOUND_LINES}줄을 넘지 않는다.
-여러 건이 이어져 있으면 나눈다. 제목은 적힌 말만 쓴다. 찾은 것이 없으면 `없음`만 답한다."""
+위치가 바로 앞줄에 따로 적혀 있으면 그 줄부터 범위에 넣는다. 여러 건이 이어져 있으면 나눈다. 제목은 적힌 말만 쓴다. 찾은 것이 없으면 `없음`만 답한다."""
+
+
+@dataclass
+class Row:
+    number: int
+    day: date | None
+    text: str
+    sender: str = ""  # 화면에만 쓰고 AI에는 보내지 않는다.
 
 
 @dataclass
@@ -50,7 +60,8 @@ class Found:
 class Scan:
     total: int
     items: list[Found]
-    parts: list[list[tuple[int, date | None, str]]]  # AI가 아직 읽지 않은 글
+    parts: list[list[Row]]  # AI가 아직 읽지 않은 글
+    site: str = ""
     read: int = 0
     seen: set[str] = field(default_factory=set)
 
@@ -65,7 +76,7 @@ class Scan:
 
     def dollars(self, prices: tuple) -> float:
         """A rough cost of letting the AI read what is left. One Korean letter is about one token."""
-        letters = sum(len(text) + 7 for part in self.parts for _, _, text in part)
+        letters = sum(len(row.text) + 7 for part in self.parts for row in part)
         calls = len(self.parts)
         return ((letters + calls * 500) * prices[0] + calls * 1000 * prices[3]) / 1_000_000
 
@@ -79,6 +90,12 @@ def decode(data: bytes) -> str | None:
         except UnicodeDecodeError:
             continue
     return None
+
+
+def site_pattern(site: str) -> re.Pattern:
+    """"P4L" also finds "p4l", "P4-L" and "P4L7F", but not "SP4L" or "P4LX"."""
+    letters = r"[\s\-]?".join(map(re.escape, site))
+    return re.compile(rf"(?<![A-Za-z0-9]){letters}(?![A-Za-z])", re.IGNORECASE)
 
 
 def make_date(year: int, month: int, day: int) -> date | None:
@@ -125,13 +142,29 @@ def read_form(lines: list[str], start: int, day: date | None, today: date) -> tu
     ), end
 
 
-def scan_text(text: str, today: date, skip: str) -> Scan:
-    """Find every form with code, and split the rest into parts for the AI."""
+def split_parts(rows: list[Row]) -> list[list[Row]]:
+    """Cut at a new message where possible, so one finding is not split in two."""
+    parts, part, size = [], [], 0
+    previous = None
+    for row in rows:
+        apart = previous is None or row.number != previous.number + 1 or row.sender != previous.sender
+        if size > PART_CHARS * 1.1 or (size > PART_CHARS and apart):
+            parts.append(part)
+            part, size = [], 0
+        part.append(row)
+        size += len(row.text) + 7
+        previous = row
+    return parts + [part] if part else parts
+
+
+def scan_text(text: str, today: date, skip: str, site: str = "") -> Scan:
+    """Find every form of the site with code, and split the rest into parts for the AI."""
+    pattern = site_pattern(site) if site else None
     lines = []
     for line in text.splitlines():
         lines += [line[i:i + LINE_CHARS] for i in range(0, len(line), LINE_CHARS)] or [""]
-    scan = Scan(text.count("\n") + 1, [], [])
-    part, size, day, index = [], 0, None, 0
+    scan = Scan(text.count("\n") + 1, [], [], site)
+    rows, day, index, name = [], None, 0, ""
     while index < len(lines):
         line = lines[index].strip()
         full, short = FULL_DATE_RE.match(line), SHORT_DATE_RE.fullmatch(line)
@@ -141,31 +174,39 @@ def scan_text(text: str, today: date, skip: str) -> Scan:
             day = past_date(int(short[1]), int(short[2]), today) or day
         if FORM_RE.search(line):
             found, index = read_form(lines, index, day, today)
-            if skip not in found.text:
+            if skip not in found.text and (not pattern or pattern.search(found.text)):
                 scan.add(found)
             continue
         index += 1
         sender = SENDER_RE.match(line)
-        if size > PART_CHARS * 1.1 or (size > PART_CHARS and (sender or not line)):
-            scan.parts.append(part)
-            part, size = [], 0
+        if sender:
+            name = (sender[1] or sender[2] or "").strip()
         # 보낸 사람 이름은 AI에 보내지 않는다.
         body = PHONE_RE.sub("[전화번호 삭제]", line[sender.end():] if sender else line).strip()
-        if short or not re.search(r"[가-힣A-Za-z]{2}", body) or (full and body.startswith("---")) or skip in body:
+        readable = re.search(r"[가-힣A-Za-z]{2}", body) or (pattern and pattern.search(body))
+        if short or not readable or (full and body.startswith("---")) or skip in body:
             continue
-        part.append((index, day, body))
-        size += len(body) + 7
-    if part:
-        scan.parts.append(part)
+        rows.append(Row(index, day, body, name))
+    if pattern:
+        near = {
+            place for index, row in enumerate(rows) if pattern.search(row.text)
+            for place in range(index - NEAR_LINES, index + NEAR_LINES + 1)
+        }
+        rows = [row for index, row in enumerate(rows) if index in near]
+    scan.parts = split_parts(rows)
     scan.sort()
     return scan
 
 
-def part_prompt(part: list[tuple[int, date | None, str]]) -> str:
-    return "\n".join(f"{number}|{body}" for number, _, body in part)
+def part_prompt(part: list[Row]) -> str:
+    return "\n".join(f"{row.number}|{row.text}" for row in part)
 
 
-def read_answer(part: list[tuple[int, date | None, str]], answer: str) -> list[Found]:
+def scan_prompt(site: str) -> str:
+    return f"{SCAN_PROMPT}\n현장 {site}의 것만 찾는다. 다른 현장 것은 뺀다." if site else SCAN_PROMPT
+
+
+def read_answer(part: list[Row], answer: str, site: str = "") -> list[Found]:
     """Turn the line numbers from the AI back into the original text."""
     found = []
     for line in answer.splitlines():
@@ -174,7 +215,12 @@ def read_answer(part: list[tuple[int, date | None, str]], answer: str) -> list[F
             continue
         start = int(match[1])
         end = min(int(match[2] or start), start + FOUND_LINES - 1)
-        rows = [row for row in part if start <= row[0] <= end]
+        rows = [row for row in part if start <= row.number <= end]
+        text = "\n".join(row.text for row in rows)
+        if site and not site_pattern(site).search(text) and OTHER_SITE_RE.search(text):
+            continue
         if rows:
-            found.append(Found(rows[0][1], match[3].strip()[:60], "\n".join(row[2] for row in rows), by_ai=True))
+            found.append(Found(
+                rows[0].day, match[3].strip()[:60], text, author=rows[0].sender, by_ai=True
+            ))
     return found
