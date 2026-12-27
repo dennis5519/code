@@ -584,7 +584,7 @@ class WorkflowTests(ProgressBase):
         chunks = await self.send(self.at(22), second, "어제 9F 대차 보양 터짐")
         self.assertIn("12/21(월) 업무일지에 저장", chunks[-1])
         self.assertIn("12/21(월) 2/3건 · 그 주 2/15건", chunks[-1])
-        [question], when, _ = self.assistant.ask.await_args.args
+        [question], when = self.assistant.ask.await_args.args
         self.assertEqual(when.strftime("%m%d"), "1221")
         self.assertEqual(question["content"][0]["text"], "9F 대차 보양 터짐")
         self.assertIn("새 건은 2번부터", question["content"][1]["text"])
@@ -1284,7 +1284,7 @@ class ScanTests(FakeApi, ProgressBase):
         interaction.data = {"values": ["1"]}
         with patch("safety.today_kst", return_value=self.at(21)):
             await view.pick(interaction)
-            self.assertEqual(view.notice, "")
+            self.assertIn("건수 **+1**", view.notice)
         self.assertEqual(self.assistant.ask.await_args.args[2], "haiku")
         self.assertIn("8F", str(self.assistant.ask.await_args.args[0]))
         self.assertTrue(self.assistant.day_entries(1, "2026-12-18"))
@@ -1390,12 +1390,35 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 2)
         self.assertIn("작성 이영희", str(render.await_args.args[0]))
 
-        # 업무일지에는 본인 것만 원래 날짜로 들어간다.
+        # 모두 원래 날짜의 업무일지와 건수에 들어가고, 다른 사람 것에는 작성자가 남는다.
         rows = self.assistant.all_entries(1)
-        self.assertTrue(0 < len(rows) < 15)
-        self.assertIn(f"본인 것 **{len(rows)}건**", view.notice)
-        self.assertTrue(all("보관함" in row["inspection"] for row in rows))
+        self.assertEqual(len(rows), 15)
+        self.assertIn("건수 **+15**", view.notice)
         self.assertTrue(all("2026-12-14" <= row["day"] <= "2026-12-18" for row in rows))
+        self.assertTrue(all((row["finder"] == "이영희") == ("대차" in row["inspection"]) for row in rows))
+        self.assertEqual({row["finder"] for row in rows}, {"", "이영희"})
+        self.assertEqual(self.assistant.counts(1, self.at(18))[1], 15)
+        row = next(row for row in rows if row["finder"])
+        day_rows = self.assistant.day_entries(1, row["day"])
+        self.assertIn("(작성 이영희)", safety.journal_text(row["day"], day_rows))
+        self.assertIn("작성 이영희", str(safety.pdf_data(day_rows, "일지")))
+        shown = safety.JournalDayView(self.client, 1, row["day"])
+        self.assertIn("작성 이영희", str(shown.to_components()))
+        from openpyxl import load_workbook
+        book = safety.build_workbook(rows, self.at(18))
+        self.assertEqual({cell.value or "" for cell in load_workbook(io.BytesIO(book))["전체"]["L"]}, {"작성자", "", "이영희"})
+
+        # 보관 파일에도 남고, 작성자 칸이 없던 옛 파일도 읽는다.
+        with patch("safety.today_kst", return_value=self.at(21)):
+            data = self.assistant.export_user(1)
+            self.assistant.import_user(5, data)
+            self.assertEqual({row["finder"] for row in self.assistant.all_entries(5)}, {"", "이영희"})
+            for entry in data["entries"]:
+                del entry["finder"]
+            self.assistant.import_user(6, data)
+            self.assertEqual({row["finder"] for row in self.assistant.all_entries(6)}, {""})
+        self.assistant.store_entries(1, row["day"], {row["number"]: {**dict(row), "finder": "", "action": "수정"}})
+        self.assertEqual(self.assistant.entry(1, row["day"], row["number"])["finder"], "이영희")
         self.assertTrue(any(item.rejected == "뜻이 모호함" for item in scan.items))
 
     async def test_collecting_without_a_name_or_with_errors(self):
@@ -1408,8 +1431,8 @@ class ScanTests(FakeApi, ProgressBase):
         with patch("safety.today_kst", return_value=self.at(21)), \
                 patch("safety.render_pdf", AsyncMock(side_effect=SafetyError("PDF"))):
             await view.make_batch(interaction)
-        self.assertEqual(self.assistant.all_entries(1), [])
-        for expected in ("**1건**을 취합", "등록돼 있지 않아", "몰렸습니다"):
+        self.assertEqual([row["finder"] for row in self.assistant.all_entries(1)], ["홍길동"])
+        for expected in ("**1건**을 취합", "몰렸습니다"):
             self.assertIn(expected, view.notice)
         self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 1)
         self.assertEqual(sum(item.done for item in view.scan.items), 1)
