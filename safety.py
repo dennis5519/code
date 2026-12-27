@@ -20,8 +20,8 @@ import discord
 
 from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
 from safety_scan import (
-    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, Found, Scan, decode, judge_prompt, part_prompt,
-    read_answer, read_judgement, scan_prompt, scan_text,
+    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, SCAN_PROMPT, Found, Scan, decode, judge_prompt, part_prompt,
+    read_answer, read_judgement, scan_text,
 )
 
 log = logging.getLogger("safety")
@@ -74,7 +74,7 @@ HAZARD_TYPES = (
     "추락", "낙하", "전도", "깔림", "충돌", "비래", "붕괴", "도괴", "끼임", "협착", "절단", "베임", "찔림",
     "감전", "화재", "폭발", "이상온도 접촉", "화학물질 누출", "접촉", "산소결핍", "기타",
 )
-FORBIDDEN_WORDS = ("샵장", "정리정돈", "체크리스트", "SOP", "실명제")
+FORBIDDEN_WORDS = ("샵장", "샾장", "정리정돈", "체크리스트", "SOP", "실명제")
 
 SYSTEM_PROMPT = """너는 건설현장 안전감시단의 부적합 카톡과 안전점검일지 작성을 돕는 봇이다.
 목표는 사용자가 현장에서 직접 본 것을 짧게 보내면, 바로 쓸 수 있는 문구로 빠르게 바꿔주는 것이다.
@@ -1681,14 +1681,11 @@ class SafetyAssistant:
         site = self.site(message.author.id, message.content.strip())
         scan = await asyncio.to_thread(scan_text, text, today_kst().date(), PRACTICE_MARK, site)
         if not scan.items and not scan.parts:
-            raise SafetyError(
-                f"파일에 **{site}** 글이 없습니다. 다른 현장이면 파일과 함께 `P5`처럼 적거나, 모두 보려면 `{ALL_SITES}`라고 적어 주세요."
-                if site else "파일에 읽을 글이 없습니다."
-            )
+            raise SafetyError("파일에 읽을 글이 없습니다.")
         return scan
 
     def site(self, user_id: int, caption: str) -> str:
-        """The site to pick out of long files. One written with the file is remembered; "" means every site."""
+        """The site picked first in long files. One written with the file is remembered; "" means no preference."""
         if caption == ALL_SITES or SITE_RE.fullmatch(caption):
             with self.connection:
                 self.connection.execute(
@@ -1699,7 +1696,7 @@ class SafetyAssistant:
         return "" if saved == ALL_SITES else saved
 
     async def choose_found(self, items: list[Found], progress) -> tuple[list[Found], str]:
-        """Let the AI go through every candidate. Different kinds of findings come first, so the pick is varied."""
+        """Let the AI go through every candidate. The user's site comes first, then different kinds of findings."""
         unread = [item for item in items if not item.approved]
         groups = [unread[start:start + JUDGE_ITEMS] for start in range(0, len(unread), JUDGE_ITEMS)]
         total, done, errors = len(groups), 0, []
@@ -1723,13 +1720,14 @@ class SafetyAssistant:
             await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
         finally:
             groups.clear()
-        seen, first, rest = set(), [], []
+        seen, ranked = set(), []
         for item in items:
             if item.approved and not item.rejected:
                 key = re.sub(r"[\W\d_]", "", item.title)
-                (rest if key in seen else first).append(item)
+                ranked.append((not item.here, key in seen, item))
                 seen.add(key)
-        return first + rest, errors[-1] if errors else ""
+        ranked.sort(key=lambda entry: entry[:2])
+        return [item for _, _, item in ranked], errors[-1] if errors else ""
 
     async def collect(
         self, user_id: int, items: list[Found], own: set[str], progress, judge: bool = True
@@ -1782,7 +1780,7 @@ class SafetyAssistant:
             known = item.day or (None if judge else today)
             for entry in entries:
                 row = {
-                    **entry, "day": known.isoformat() if known else "", "duplicate_of": None, "text": item.text,
+                    **entry, "day": known.isoformat() if known else "", "duplicate_of": None, "text": item.text, "here": item.here,
                     "finder": "" if finder in own else finder or "이름 없음",
                     "stored": bool(known) and 0 <= (today - known).days <= JOURNAL_DAYS,
                 }
@@ -1834,7 +1832,7 @@ class SafetyAssistant:
 
         async def read(part) -> None:
             messages = [{"role": "user", "content": part_prompt(part)}]
-            answer = await self.call(SCAN_MODEL, scan_prompt(scan.site), messages, "low")
+            answer = await self.call(SCAN_MODEL, SCAN_PROMPT, messages, "low")
             for item in read_answer(part, answer, scan.site):
                 scan.add(item)
             scan.parts.remove(part)
@@ -2384,9 +2382,12 @@ class ScanView(discord.ui.LayoutView):
         self.page = min(max(self.page, 0), pages - 1)
         shown = found[self.page * SCAN_PAGE:(self.page + 1) * SCAN_PAGE]
         by_ai = sum(item.by_ai for item in scan.items)
-        head = f"# 📂 긴 글 스캔{f' · {scan.site}' if scan.site else ''}\n**{scan.total:,}줄**　📨 양식 **{len(scan.items) - by_ai:,}건**"
+        head = f"# 📂 긴 글 스캔\n**{scan.total:,}줄**　📨 양식 **{len(scan.items) - by_ai:,}건**"
         if scan.read:
             head += f"　🤖 AI가 찾은 것 **{by_ai:,}건**"
+        if scan.site:
+            here = sum(item.here for item in scan.items)
+            head += f"\n📍 **{scan.site}** {here:,}건　다른 현장 {len(scan.items) - here:,}건"
         if self.words:
             head += f"\n🔎 **{discord.utils.escape_markdown(self.words)}** {len(found):,}건만 보는 중"
         children = [text(head)]
@@ -2483,7 +2484,7 @@ class ScanView(discord.ui.LayoutView):
         if len(found) > SCAN_PDF_ITEMS:
             text += f"\n-# PDF에는 최근 {SCAN_PDF_ITEMS}건만 있고, 텍스트 파일에는 전부 있습니다."
         try:
-            data = await render_pdf(scan_pdf_data(found[:SCAN_PDF_ITEMS], f"{self.scan.site} 스캔 결과".strip()))
+            data = await render_pdf(scan_pdf_data(found[:SCAN_PDF_ITEMS], "스캔 결과"))
             files.insert(0, discord.File(io.BytesIO(data), f"{name}.pdf"))
         except SafetyError as error:
             text = f"📄 찾은 {len(found):,}건입니다.\n⚠️ {error}"
@@ -2571,6 +2572,8 @@ class ScanView(discord.ui.LayoutView):
             if days:
                 lines.append(" · ".join(f"{day_label(day)} {count}건" for day, count in sorted(days.items(), reverse=True)))
                 lines.append(f"📋 {self.bot.safety.status_text(self.user_id, today_kst())}")
+            if judge and self.scan.site and (away := sum(not row["here"] for row in rows)):
+                lines.append(f"📍 {self.scan.site} {len(rows) - away}건 + 모자라서 다른 현장 {away}건")
             if judge and 0 < len(rows) < WEEKLY_GOAL:
                 lines.append(f"-# 파일에 쓸 만한 것이 {len(rows)}건뿐이라 {WEEKLY_GOAL}건을 채우지 않았습니다.")
             if len(stored) < len(rows):
@@ -2598,7 +2601,7 @@ class ScanView(discord.ui.LayoutView):
             await self.show()
 
     async def send_collected(self, channel, rows: list[dict]) -> None:
-        title = f"{self.scan.site} 취합 일지".strip()
+        title = "취합 일지"
         blocks = collected_blocks(rows)
         chunks, current = [], f"# 📋 {title}　{len(rows)}건"
         for block in blocks:
@@ -3525,7 +3528,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             text(
                 "### 🔍 버튼으로 찾고 쓰기\n작업을 고르면 **볼 것 5개**가 나오고, 본 것을 고르면 **일지와 카톡 양식**이 됩니다.\n"
                 "`찾기`　이 화면 열기\n`오늘 작업: 덕트, 용접`　오늘 작업에 맞춰 보기\n"
-                "`긴 메모장 파일(.txt)`　보내기만 하면 P4L 15건을 일지로 만들기"
+                "`긴 메모장 파일(.txt)`　보내기만 하면 15건을 일지로 만들기"
             ),
             discord.ui.ActionRow(JournalMenuButton("find")),
             line(),

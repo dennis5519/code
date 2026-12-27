@@ -1312,30 +1312,20 @@ class ScanTests(FakeApi, ProgressBase):
         await view.on_timeout()
         self.assertTrue(view.to_components())
 
-    async def test_only_the_site_is_kept(self):
+    async def test_own_site_comes_first(self):
         for text in ("P4L 7F", "p4l", "P4-L 3열", "P4L7F", "(P4L)"):
             self.assertTrue(safety_scan.site_pattern("P4L").search(text), text)
         for text in ("P4 7F", "P5L", "SP4L", "P4LX"):
             self.assertIsNone(safety_scan.site_pattern("P4L").search(text), text)
-        filler = "\n".join(f"전달사항 {index}" for index in range(50))
-        other = SCAN_FORM.replace("P4L", "P5")
-        scan = self.scan(f"{SCAN_FORM}\n\n{other}\n\n{filler}\nP4L 7F\n개구부 덮개 없음\n{filler}", "P4L")
-        self.assertEqual(len(scan.items), 1)
-        self.assertEqual(len(scan.parts[0]), 7)  # P4L 줄과 앞뒤 3줄
-        self.assertIn("개구부 덮개 없음", safety.part_prompt(scan.parts[0]))
-
-        self.assertIn("P4L", safety.scan_prompt("P4L"))
-        part = [safety_scan.Row(1, None, "P5 8F 난간 없음"), safety_scan.Row(2, None, "P4L 7F"), safety_scan.Row(3, None, "덮개 없음")]
-        found = safety.read_answer(part, "1|난간 없음\n2-3|덮개 없음\n3|덮개 없음", "P4L")
-        self.assertEqual([item.text for item in found], ["P4L 7F\n덮개 없음", "덮개 없음"])
+        scan = self.scan(f"{SCAN_FORM.replace('P4L', 'P3')}\n\n{SCAN_FORM.replace('1218', '1101')}\n\nP3 7F 덮개 없음", "P4L")
+        self.assertEqual([item.here for item in scan.items], [True, False])  # 날짜가 옛날이라도 내 현장이 먼저다.
+        found = safety.read_answer(scan.parts[0], f"{scan.parts[0][0].number}|덮개 없음", "P4L")
+        self.assertEqual([item.here for item in found], [False])
 
         self.assertEqual(self.assistant.site(1, "이거 정리해줘"), "P4L")
         self.assertEqual(self.assistant.site(1, "p5"), "P5")
         self.assertEqual((self.assistant.site(1, ""), self.assistant.site(2, "")), ("P5", "P4L"))
         self.assertEqual(self.assistant.site(1, "전체"), "")
-        data = b"P5 memo\n" * 5000
-        with self.assertRaisesRegex(SafetyError, "P4L"):
-            await self.assistant.open_scan(make_message("", [make_attachment("m.txt", size=len(data), data=data)], user_id=2))
 
     async def test_sending_a_file_does_everything(self):
         memos = "\n\n".join(f"P4L {floor}F {thing} 없음" for floor in range(1, 6) for thing in ("소화기", "개구부덮개", "안전난간대"))
@@ -1377,6 +1367,40 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertIn("AI 키", view.notice)
         self.assertEqual((view.busy, len(view.scan.parts)), ("", 1))
         channel.send.assert_not_awaited()
+
+    def test_real_chat_shapes(self):
+        form = (
+            "2026. 12. 17. 오후 7:56, JK 박가나 조장 1111 2222 : {head} 1217 - 안전30\n1. 작성자 : JK 박가나\n"
+            "2. 협력사명 : 한국(D)\n3. 위치 : {place}\n5. 팀리더 : 김OO\n6. 유형 : 추락\n"
+            "8. 현장 불합리사항\n{problem}\n\n9.위반항목 \n2-16. 조도 미확보\n2-19. 대책 미준수\n"
+        )
+        heads = ("[ 부적합 현황공유 ]", "[부적합 현황공유]", "부적합 현황공유]", "[부적합 현황공유")
+        chat = "2026년 12월 17일 목요일\n2026. 12. 17. 오후 2:42: JK 이다라 대원 3333 4444님이 들어왔습니다.\n메시지가 삭제되었습니다.\n" + "".join(
+            form.format(head=head, place=f"P3L {floor}F", problem=f"-덮개 {floor}EA 미설치") for floor, head in enumerate(heads)
+        )
+        scan = self.scan(chat, "P4L")
+        self.assertEqual((len(scan.items), scan.parts), (4, []))
+        for item in scan.items:
+            self.assertEqual((item.day, item.author), (date(2026, 12, 17), "JK 박가나"))
+            self.assertTrue(item.title.startswith("덮개"))
+            self.assertTrue(item.text.endswith("2-19. 대책 미준수"))
+
+    async def test_other_sites_fill_what_is_missing(self):
+        near = [SCAN_FORM.replace("7F", f"{floor}F") for floor in range(3)]
+        far = [SCAN_FORM.replace("P4L", "P3").replace("7F", f"{floor}F") for floor in range(30)]
+        view = self.view(self.scan("\n\n".join(far + near), "P4L"))
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 41)))
+
+        async def ask(messages, now, key):
+            return ENTRY.replace("7F", safety_scan.form_field(messages[0]["content"][0]["text"], "위치"))
+
+        self.assistant.ask, channel = ask, SimpleNamespace(send=AsyncMock())
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch("safety.render_pdf", AsyncMock(return_value=b"%PDF")):
+            await view.run(channel)
+        self.assertIn("P4L 3건 + 모자라서 다른 현장 12건", view.notice)
+        rows = self.assistant.all_entries(1)
+        self.assertEqual((len(rows), sum("P4L" in row["inspection"] for row in rows)), (15, 3))
 
     async def test_topping_up_when_some_cannot_be_written(self):
         text = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(1, 31))

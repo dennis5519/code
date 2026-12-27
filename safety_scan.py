@@ -13,10 +13,10 @@ PART_CHARS = 40_000
 LINE_CHARS = 500
 FORM_LINES = 40
 FOUND_LINES = 15
-NEAR_LINES = 3  # 현장 이름이 적힌 줄과 함께 읽을 앞뒤 줄
 
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?82[-.\s]?0?|0)1[016789][-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)")
-FORM_RE = re.compile(r"\[\s*부적합\s*현황\s*공유\s*\].*")
+FORM_RE = re.compile(r"(?:\[\s*부적합\s*현황\s*공유|부적합\s*현황\s*공유\s*\]).*")  # 괄호 한쪽이 빠진 것도 있다.
+SYSTEM_LINE_RE = re.compile(r"님이 (?:들어왔|나갔)습니다|님을 (?:초대|내보)|메시지가 삭제되었습니다|^(?:사진|동영상|이모티콘)(?: \d+장)?$")
 # 카카오톡 대화 내보내기의 말머리: PC "[이름] [오전 9:12] ", 휴대폰 "2026년 12월 22일 오전 9:12, 이름 : "
 SENDER_RE = re.compile(
     r"\[([^\[\]]{1,40})\] \[(?:오전|오후) \d{1,2}:\d{2}\] ?"
@@ -24,7 +24,6 @@ SENDER_RE = re.compile(
 )
 FULL_DATE_RE = re.compile(r"[-\s]*(\d{4})\s*[년.\-/]\s*(\d{1,2})\s*[월.\-/]\s*(\d{1,2})(?!\d)")
 SHORT_DATE_RE = re.compile(r"\W*(\d{1,2})(?:/|월\s*)(\d{1,2})일?\s*(?:\(?[월화수목금토일](?:요일)?\)?)?\W*")
-OTHER_SITE_RE = re.compile(r"(?<![A-Za-z0-9])P\d[A-Za-z]?(?![A-Za-z])", re.IGNORECASE)
 FOUND_RE = re.compile(r"\W*(\d+)(?:\s*[-~]\s*(\d+))?\s*\|\s*(.+)")
 
 SCAN_PROMPT = f"""건설현장 메모에서 안전 부적합을 적은 줄을 찾는다.
@@ -66,6 +65,7 @@ class Found:
     author: str = ""
     by_ai: bool = False
     done: bool = False
+    here: bool = True  # 사용자의 현장 것인지. 아니면 모자랄 때만 쓴다.
     approved: bool = False  # AI가 일지로 만들 만하다고 본 것
     rejected: str = ""  # AI가 일지로 만들지 않기로 한 이유
 
@@ -86,7 +86,7 @@ class Scan:
             self.items.append(item)
 
     def sort(self) -> None:
-        self.items.sort(key=lambda item: item.day or date.min, reverse=True)
+        self.items.sort(key=lambda item: (item.here, item.day or date.min), reverse=True)
 
     def dollars(self, prices: tuple) -> float:
         """A rough cost of letting the AI read what is left. One Korean letter is about one token."""
@@ -139,13 +139,13 @@ def read_form(lines: list[str], start: int, day: date | None, today: date) -> tu
         line = lines[end].strip()
         if FORM_RE.search(line) or SENDER_RE.match(line) or FULL_DATE_RE.match(line):
             break
-        if last_section and not re.match(r"[-•·*]", line):
+        if last_section and not re.match(r"[-•·*]|\d+\s*-\s*\d+", line):
             break
         last_section = last_section or bool(re.match(r"9\s*\.", line))
         form.append(line)
         end += 1
     text = PHONE_RE.sub("[전화번호 삭제]", "\n".join(form).strip())
-    written = re.search(r"\]\s*(\d{2})(\d{2})\s*-", form[0])
+    written = re.search(r"공유\s*\]?\s*(\d{2})(\d{2})\s*-", form[0])
     if written:
         # 연말 양식을 새해에 공유해도 맞도록, 대화 날짜보다 앞선 가장 가까운 날로 본다.
         day = past_date(int(written[1]), int(written[2]), day or today) or day
@@ -172,7 +172,7 @@ def split_parts(rows: list[Row]) -> list[list[Row]]:
 
 
 def scan_text(text: str, today: date, skip: str, site: str = "") -> Scan:
-    """Find every form of the site with code, and split the rest into parts for the AI."""
+    """Find every form with code, and split the rest into parts for the AI. Those of the site are marked."""
     pattern = site_pattern(site) if site else None
     lines = []
     for line in text.splitlines():
@@ -188,7 +188,8 @@ def scan_text(text: str, today: date, skip: str, site: str = "") -> Scan:
             day = past_date(int(short[1]), int(short[2]), today) or day
         if FORM_RE.search(line):
             found, index = read_form(lines, index, day, today)
-            if skip not in found.text and (not pattern or pattern.search(found.text)):
+            found.here = not pattern or bool(pattern.search(found.text))
+            if skip not in found.text:
                 scan.add(found)
             continue
         index += 1
@@ -198,15 +199,9 @@ def scan_text(text: str, today: date, skip: str, site: str = "") -> Scan:
         # 보낸 사람 이름은 AI에 보내지 않는다.
         body = PHONE_RE.sub("[전화번호 삭제]", line[sender.end():] if sender else line).strip()
         readable = re.search(r"[가-힣A-Za-z]{2}", body) or (pattern and pattern.search(body))
-        if short or not readable or (full and body.startswith("---")) or skip in body:
+        if short or not readable or (full and re.fullmatch(r"[-\s일]*(?:[월화수목금토일]요일)?[-\s]*", line[full.end():])) or skip in body or SYSTEM_LINE_RE.search(line):
             continue
         rows.append(Row(index, day, body, name))
-    if pattern:
-        near = {
-            place for index, row in enumerate(rows) if pattern.search(row.text)
-            for place in range(index - NEAR_LINES, index + NEAR_LINES + 1)
-        }
-        rows = [row for index, row in enumerate(rows) if index in near]
     scan.parts = split_parts(rows)
     scan.sort()
     return scan
@@ -214,10 +209,6 @@ def scan_text(text: str, today: date, skip: str, site: str = "") -> Scan:
 
 def part_prompt(part: list[Row]) -> str:
     return "\n".join(f"{row.number}|{row.text}" for row in part)
-
-
-def scan_prompt(site: str) -> str:
-    return f"{SCAN_PROMPT}\n현장 {site}의 것만 찾는다. 다른 현장 것은 뺀다." if site else SCAN_PROMPT
 
 
 def read_answer(part: list[Row], answer: str, site: str = "") -> list[Found]:
@@ -231,11 +222,10 @@ def read_answer(part: list[Row], answer: str, site: str = "") -> list[Found]:
         end = min(int(match[2] or start), start + FOUND_LINES - 1)
         rows = [row for row in part if start <= row.number <= end]
         text = "\n".join(row.text for row in rows)
-        if site and not site_pattern(site).search(text) and OTHER_SITE_RE.search(text):
-            continue
         if rows:
             found.append(Found(
-                rows[0].day, match[3].strip()[:60], text, author=rows[0].sender, by_ai=True
+                rows[0].day, match[3].strip()[:60], text, author=rows[0].sender, by_ai=True,
+                here=not site or bool(site_pattern(site).search(text)),
             ))
     return found
 
