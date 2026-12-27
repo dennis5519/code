@@ -1119,6 +1119,37 @@ class FindTests(ProgressBase):
         self.assertLessEqual({"safety:v1:work", "safety:v1:check"}, custom_ids)
 
 
+class PracticeTests(ProgressBase):
+    async def test_examples_are_marked_and_never_stored(self):
+        client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: True)
+        for key, work in safety.WORKS.items():
+            for check in work.checks:
+                card = safety.practice_card(1, check)
+                for field in ("점검내용", "조치결과"):
+                    self.assertIn(f"**{field}**: {safety.PRACTICE_MARK}", card)
+                self.assertNotIn("```", card)
+            view = safety.PracticeView(key)
+            self.assertTrue(view.to_components())
+            texts = [i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+            self.assertEqual(sum(safety.PRACTICE_MARK in text for text in texts), 3)
+            self.assertLess(sum(map(len, texts)), 4000)
+        self.assertIsInstance(safety.requested_find(client, 1, "연습"), safety.PracticeView)
+
+        interaction = make_interaction(self.assistant)
+        interaction.client = client
+        await JournalMenuButton("practice").callback(interaction)
+        self.assertIsInstance(interaction.followup.send.await_args.kwargs["view"], safety.PracticeView)
+        await JournalMenuButton("again").callback(interaction)
+        with patch.object(safety.PracticeSelect, "values", ["fire"]):
+            await safety.PracticeSelect(client).callback(interaction)
+        self.assertEqual(interaction.edit_original_response.await_count, 2)
+        self.assertEqual(self.assistant.all_entries(1), [])
+
+        with self.assertRaisesRegex(SafetyError, "연습용"):
+            await self.send(self.at(21), REPLY, card)
+        self.assertEqual(self.assistant.all_entries(1), [])
+
+
 class MemberTests(BackupBase):
     def member_client(self, dm=None):
         client = self.start(dm or FakeDM())

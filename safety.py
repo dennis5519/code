@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import sys
 from dataclasses import dataclass, replace
@@ -1637,6 +1638,8 @@ class SafetyAssistant:
             now = today_kst()
             day = now.strftime("%Y-%m-%d")
             text, images = await self.read_message(message)
+            if PRACTICE_MARK in text:
+                raise SafetyError("연습용 예시는 업무일지로 만들 수 없습니다. 직접 본 것을 보내 주세요.")
             target, text = split_date(text, now)
             self.use_quota(user_id, day)
             if target:
@@ -2031,7 +2034,7 @@ class SearchView(discord.ui.LayoutView):
 
 
 class JournalMenuButton(
-    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget|members|find|today|write|place)"
+    discord.ui.DynamicItem[discord.ui.Button], template=r"safety:v1:menu:(?P<action>home|improve|excel|week|whole|model|contacts|forget|members|find|today|write|place|practice|again)"
 ):
     LABELS = {
         "home": ("날짜 목록", "📒"), "improve": ("개선 확인", "🔧"), "excel": ("엑셀", "📊"),
@@ -2039,6 +2042,7 @@ class JournalMenuButton(
         "contacts": ("담당자", "👤"), "forget": ("모두 지우기", "🗑️"),
         "members": ("대원 관리", "👥"), "find": ("부적합 찾기", "🔍"),
         "today": ("오늘 작업 넣기", "🗓️"), "write": ("직접 작성", "✍️"), "place": ("위치 고정", "📍"),
+        "practice": ("연습 모드", "🎓"), "again": ("다시 뽑기", "🎲"),
     }
 
     def __init__(self, action: str, count: int = 0):
@@ -2054,11 +2058,17 @@ class JournalMenuButton(
 
     async def callback(self, interaction: discord.Interaction):
         bot = interaction.client
-        if self.action in ("find", "today", "write", "place"):
+        if self.action in ("find", "today", "write", "place", "practice", "again"):
             if not bot.can_use_safety(interaction.user.id):
                 await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
             elif self.action == "find":
                 await open_find(bot, interaction)
+            elif self.action == "practice":
+                await interaction.response.defer(ephemeral=interaction.guild_id is not None, thinking=True)
+                await interaction.followup.send(view=PracticeView())
+            elif self.action == "again":
+                await interaction.response.defer()
+                await interaction.edit_original_response(view=PracticeView())
             elif self.action == "today":
                 await interaction.response.send_modal(TodayWorkModal(bot))
             else:
@@ -2344,7 +2354,7 @@ class JournalRestoreView(discord.ui.LayoutView):
     def __init__(self, bot):
         super().__init__(timeout=None)
         for select in (JournalDaySelect(bot, []), EntryEditSelect(bot, []), ImproveSelect(bot, []),
-                       ContactSelect(bot, {}), WorkSelect(bot)):
+                       ContactSelect(bot, {}), WorkSelect(bot), PracticeSelect(bot)):
             self.add_item(discord.ui.ActionRow(select))
         self.add_item(discord.ui.ActionRow(CheckSelect(bot, list(WORKS)[:1])))
 
@@ -2532,6 +2542,9 @@ class FindingModal(discord.ui.Modal):
         location, violation = one_line(self.location.value, 60), one_line(self.violation.value, 100).rstrip(" .,")
         contractor = one_line(self.contractor.value, 80)
         banned = [word for word in FORBIDDEN_WORDS if word.lower() in violation.lower()]
+        if any(PRACTICE_MARK in value for value in (location, violation, contractor)):
+            await interaction.followup.send("⚠️ 연습용 예시는 업무일지로 만들 수 없습니다.", ephemeral=private)
+            return
         if banned:
             await interaction.followup.send(
                 f"⚠️ **일지 작성 불가** · {', '.join(banned)} 내용은 일지에 쓸 수 없습니다.", ephemeral=private
@@ -2642,10 +2655,78 @@ class FindView(discord.ui.LayoutView):
             children.append(row(CheckSelect(bot, list(works))))
         children += [
             line(),
-            row(JournalMenuButton("today"), JournalMenuButton("write"), JournalMenuButton("place")),
+            row(JournalMenuButton("today"), JournalMenuButton("write"), JournalMenuButton("place"),
+                JournalMenuButton("practice")),
             text("-# 직접 본 것만 고르세요. AI를 쓰지 않아 바로 나오고 요금이 없습니다."),
         ]
         self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+PRACTICE_MARK = "[연습용 예시]"
+PRACTICE_COMPANIES = ("가나건설", "다라설비", "마바전기", "사아기공")  # 모두 가상의 이름이다.
+HAZARD_REASONS = {
+    "추락": "몇 미터 높이에서도 떨어지면 크게 다칩니다.",
+    "낙하": "작은 물건도 높은 곳에서 떨어지면 아래 작업자가 크게 다칩니다.",
+    "전도": "넘어지면서 옆 작업자를 덮치거나 통로를 막습니다.",
+    "충돌": "지나가는 작업자가 부딪혀 다칩니다.",
+    "깔림": "무거운 물체에 깔리면 스스로 빠져나오기 어렵습니다.",
+    "붕괴": "쌓인 자재가 한꺼번에 무너져 피할 시간이 없습니다.",
+    "협착": "몸이 끼이면 순식간에 크게 다칩니다.",
+    "끼임": "옷이나 손이 말려 들어가면 멈추기 어렵습니다.",
+    "베임": "스치기만 해도 깊게 베일 수 있습니다.",
+    "찔림": "눈이나 얼굴 높이에 있으면 특히 위험합니다.",
+    "감전": "물기나 금속에 닿으면 전류가 몸으로 흐릅니다.",
+    "화재": "불티 하나로도 불이 번질 수 있습니다.",
+    "폭발": "새어 나온 가스가 불티를 만나면 터질 수 있습니다.",
+    "이상온도 접촉": "겉보기로는 뜨거운지 알기 어려워 화상을 입습니다.",
+    "화학물질 누출": "피부나 눈에 닿거나 들이마시면 다칩니다.",
+    "산소결핍": "느끼지 못한 채 바로 쓰러질 수 있습니다.",
+}
+
+
+def practice_card(number: int, check: Check) -> str:
+    """A made-up example for learning the wording. Every sentence is marked, and nothing is stored."""
+    location = f"{random.choice('ABC')}동 {random.randint(1, 9)}층 {random.choice('ABCDEFGH')}/{random.randint(1, 40)}열"
+    company = random.choice(PRACTICE_COMPANIES)
+    violation = re.sub(r" (미체결|미부착|미설치)$", rf" {random.randint(1, 6)}EA \1", check.violation)
+    return (
+        f"### {PRACTICE_MARK} {number}. {check.violation}\n"
+        f"* **점검내용**: {PRACTICE_MARK} {location} {with_particle(violation)} 인한 {check.hazard} 위험 확인\n"
+        f"* **재해유형**: {check.hazard}\n* **협력사명**: {company} (가상)\n"
+        f"* **조치결과**: {PRACTICE_MARK} {company} 관리자에게 {violation}에 따른 {check.hazard} 위험성 및 "
+        f"{check.method}에 대해 지도 및 조언\n"
+        f"-# 💡 {HAZARD_REASONS[check.hazard]}\n-# 👀 볼 것: {check.look}"
+    )
+
+
+class PracticeSelect(discord.ui.Select):
+    def __init__(self, bot):
+        super().__init__(custom_id="safety:v1:practice", placeholder="🎓 작업을 고르면 그 작업의 예시가 나옵니다", options=[
+            discord.SelectOption(label=work.name, value=key, emoji=work.emoji) for key, work in WORKS.items()
+        ])
+        self.bot = bot
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await interaction.edit_original_response(view=PracticeView(self.values[0]))
+
+
+class PracticeView(discord.ui.LayoutView):
+    """Three made-up examples. They never reach the journal, the counts or the files."""
+
+    def __init__(self, work: str | None = None):
+        super().__init__(timeout=600)
+        checks = [check for key in ([work] if work else WORKS) for check in WORKS[key].checks]
+        text, line = discord.ui.TextDisplay, discord.ui.Separator
+        title = f" · {WORKS[work].emoji} {WORKS[work].name}" if work else ""
+        children = [text(f"# 🎓 연습 모드{title}\n지어낸 예시입니다. 업무일지와 건수에 **들어가지 않습니다.**")]
+        for number, check in enumerate(random.sample(checks, DAILY_GOAL), 1):
+            children += [line(), text(practice_card(number, check))]
+        children += [
+            line(), discord.ui.ActionRow(PracticeSelect(None)),
+            discord.ui.ActionRow(JournalMenuButton("again"), JournalMenuButton("find")),
+        ]
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(120, 120, 220)))
 
 
 def plan_view(bot, user_id: int, plan: str) -> FindView:
@@ -2656,11 +2737,13 @@ def plan_view(bot, user_id: int, plan: str) -> FindView:
     return FindView(bot, user_id, works, notice)
 
 
-def requested_find(bot, user_id: int, text: str) -> FindView | None:
+def requested_find(bot, user_id: int, text: str) -> discord.ui.LayoutView | None:
     """The screen for messages such as "찾기" or "오늘 작업: 용접, 덕트"."""
     text = text.strip()
     if text in FIND_WORDS:
         return FindView(bot, user_id)
+    if text in ("연습", "연습 모드", "연습모드"):
+        return PracticeView()
     plan = TODAY_WORK_RE.fullmatch(text)
     return plan_view(bot, user_id, plan.group(1)) if plan else None
 
