@@ -1297,8 +1297,15 @@ class ScanTests(FakeApi, ProgressBase):
         await view.read_rest(blocked)
         blocked.response.send_message.assert_awaited_once()
         view.busy = ""
-        await view.send_file(interaction)
+        view.scan.items[0].rejected = "뜻이 모호함"
+        await view.send_file(interaction)  # 실제로 PDF를 그린다.
         self.assertIn("23건", interaction.followup.send.await_args.args[0])
+        pdf, plain = interaction.followup.send.await_args.kwargs["files"]
+        self.assertTrue(pdf.fp.read().startswith(b"%PDF"))
+        self.assertEqual((pdf.filename[-4:], plain.filename[-4:]), (".pdf", ".txt"))
+        with patch("safety.render_pdf", AsyncMock(side_effect=SafetyError("PDF 오류"))):
+            await view.send_file(interaction)
+        self.assertEqual(len(interaction.followup.send.await_args.kwargs["files"]), 1)
         await view.on_timeout()
         self.assertTrue(view.to_components())
 

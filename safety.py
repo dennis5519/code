@@ -62,6 +62,7 @@ SCAN_AT_ONCE = 3
 SCAN_PICKS = 5
 SCAN_PAGE = 10
 JUDGE_ITEMS = 40
+SCAN_PDF_ITEMS = 300  # 더 많으면 PDF가 너무 길고 만드는 데 오래 걸린다.
 DEFAULT_SITE = "P4L"
 SITE_RE = re.compile(r"[A-Za-z]\d[A-Za-z0-9]{0,4}")
 ALL_SITES = "전체"
@@ -2237,6 +2238,23 @@ def collected_blocks(rows: list[dict]) -> list[str]:
     ]
 
 
+def scan_pdf_data(items: list[Found], title: str) -> dict:
+    """The scanned text as it was written, by day, for safety_pdf.py."""
+    days: dict[str, list] = {}
+    for number, item in enumerate(items, 1):
+        label = f"{item.day} ({'월화수목금토일'[item.day.weekday()]})" if item.day else "날짜 없음"
+        tags = [f"작성 {name}"] if (name := member_name(item.author)) else []
+        tags += ["제외"] if item.rejected else []
+        fields = [("AI가 찾은 글" if item.by_ai else "카톡 양식", item.text)]
+        if item.rejected:
+            fields.append(("제외한 이유", item.rejected))
+        days.setdefault(label, []).append({"number": number, "title": item.title, "tags": tags, "fields": fields})
+    return {
+        "title": title, "summary": f"{len(items)}건 · 파일에 있던 원문",
+        "days": [{"label": f"{label}  {len(entries)}건", "entries": entries} for label, entries in days.items()],
+    }
+
+
 def is_countable(item: Found) -> bool:
     """Whether this can fill the weekly goal: a kind that counts, not made yet, on a day the journal keeps."""
     problem = f"{item.title}\n{item.text}" if item.by_ai else item.title
@@ -2439,8 +2457,17 @@ class ScanView(discord.ui.LayoutView):
             f"[{index}] {item.day or '날짜 없음'} {item.title}\n{item.text}".replace("\n", "\r\n")
             for index, item in enumerate(found, 1)
         )
-        file = discord.File(io.BytesIO(body.encode("utf-8-sig")), "스캔결과.txt")
-        await interaction.followup.send(f"📄 찾은 {len(found):,}건입니다.", file=file)
+        name = f"scan_{today_kst():%Y-%m-%d}"
+        files = [discord.File(io.BytesIO(body.encode("utf-8-sig")), f"{name}.txt")]
+        text = f"📄 찾은 {len(found):,}건입니다. PDF를 누르면 바로 볼 수 있습니다."
+        if len(found) > SCAN_PDF_ITEMS:
+            text += f"\n-# PDF에는 최근 {SCAN_PDF_ITEMS}건만 있고, 텍스트 파일에는 전부 있습니다."
+        try:
+            data = await render_pdf(scan_pdf_data(found[:SCAN_PDF_ITEMS], f"{self.scan.site} 스캔 결과".strip()))
+            files.insert(0, discord.File(io.BytesIO(data), f"{name}.pdf"))
+        except SafetyError as error:
+            text = f"📄 찾은 {len(found):,}건입니다.\n⚠️ {error}"
+        await interaction.followup.send(text, files=files)
 
     async def start(self, interaction: discord.Interaction, busy: str) -> bool:
         """Lock the screen while the AI works, so a second tap does not pay twice."""
