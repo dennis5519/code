@@ -1343,48 +1343,75 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertGreaterEqual(len(scan.items), 15)
         self.assertLess(total - len(scan.parts), total)
 
-    async def test_batch_makes_fifteen_real_ones(self):
-        forms = [SCAN_FORM.replace("1218", f"12{day:02d}").replace("7F", f"{floor}F")
-                 for day in range(12, 19) for floor in range(1, 4)]
-        forms.append(SCAN_FORM.replace("보관함 스토퍼", "그라인더 덮개"))
-        forms.append(SCAN_FORM.replace("보관함 스토퍼 미체결", "정리정돈 미흡"))
-        text = "\n\n".join(forms)
-        scan = self.scan(text, "P4L")
-        numbers = iter(range(1, 1000))
+    async def test_ai_picks_and_collects_from_everyone(self):
+        mine = [SCAN_FORM.replace("1218", f"12{day}").replace("7F", f"{floor}F")
+                for day in range(14, 19) for floor in (1, 2)]
+        others = [form.replace("홍길동", "이영희").replace("보관함", "대차") for form in mine]
+        excluded = [SCAN_FORM.replace("보관함 스토퍼", "그라인더 덮개"), SCAN_FORM.replace("보관함 스토퍼", "이상한 것")]
+        scan = self.scan("\n\n".join(mine + others + excluded), "P4L")
+        self.assistant.save_member(1, "홍길동")
+        judged = []
+
+        async def call(key, system, messages, effort):
+            self.assertEqual((key, system), ("haiku", safety.JUDGE_PROMPT))
+            judged.append(messages[0]["content"])
+            lines = messages[0]["content"].splitlines()
+            return "\n".join(f"{line.split('|')[0]}|" + ("X|뜻이 모호함" if "이상한" in line else "O") for line in lines)
 
         async def ask(messages, now, key):
-            self.assertEqual(key, "haiku")
-            count = str(messages).count("[부적합 현황공유]")
-            return "\n\n".join(
-                ENTRY.replace("1번", f"{number}번").replace("7F", f"{number}F")
-                for number in (next(numbers) for _ in range(count))
-            )
+            text = messages[0]["content"][0]["text"]
+            place = safety_scan.form_field(text, "위치")
+            thing = "대차" if "대차" in text else "보관함"
+            return ENTRY.replace("7F 충돌", f"{place} {thing} 충돌").replace("대차 보양", thing)
 
-        self.assistant.ask = ask
+        self.assistant.call, self.assistant.ask = call, ask
         view = self.view(scan)
+        self.assertEqual(len(view.matches()), 22)  # 다른 사람 것도 처음부터 보인다.
         interaction = make_interaction(self.assistant)
-        with patch("safety.today_kst", return_value=self.at(21)):
-            self.assertEqual(sum(map(safety.is_countable, scan.items)), 21)
+        interaction.channel = SimpleNamespace(send=AsyncMock())
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch("safety.render_pdf", AsyncMock(return_value=b"%PDF")) as render:
             await view.make_batch(interaction)
+        self.assertNotIn("홍길동", judged[0])
+        self.assertNotIn("그라인더", judged[0])
+        self.assertIn("위치: P4L 1F", judged[0])
+        self.assertIn("**15건**을 취합", view.notice)
+        sent = [call.args[0] for call in interaction.channel.send.await_args_list]
+        self.assertTrue(all(len(text) <= 2000 for text in sent))
+        self.assertEqual("".join(sent).count("**점검내용**"), 15)
+        self.assertIn("작성 이영희", "".join(sent))
+        self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 2)
+        self.assertIn("작성 이영희", str(render.await_args.args[0]))
+
+        # 업무일지에는 본인 것만 원래 날짜로 들어간다.
         rows = self.assistant.all_entries(1)
-        self.assertEqual(len(rows), 15)
-        self.assertEqual({row["day"] for row in rows}, {f"2026-12-{day}" for day in range(14, 19)})
-        self.assertIn("**15건**", view.notice)
-        self.assertEqual(sum(item.done for item in scan.items), 15)
-        self.assertIsInstance(interaction.followup.send.await_args.kwargs["view"], JournalView)
+        self.assertTrue(0 < len(rows) < 15)
+        self.assertIn(f"본인 것 **{len(rows)}건**", view.notice)
+        self.assertTrue(all("보관함" in row["inspection"] for row in rows))
+        self.assertTrue(all("2026-12-14" <= row["day"] <= "2026-12-18" for row in rows))
+        self.assertTrue(any(item.rejected == "뜻이 모호함" for item in scan.items))
 
-        # 다른 사람 것이 섞여 있으면 만들지 않는다.
-        view = self.view(self.scan(f"{text}\n\n{SCAN_FORM.replace('홍길동', '이영희')}"))
+    async def test_collecting_without_a_name_or_with_errors(self):
+        text = f"{SCAN_FORM}\n\n{SCAN_FORM.replace('홍길동', '이영희').replace('7F', '9F')}"
+        self.assistant.call = AsyncMock(return_value="1|O\n2|O\n9|O\n잡담")
+        self.assistant.ask = AsyncMock(side_effect=[ENTRY, SafetyError("몰렸습니다")])
+        view = self.view(self.scan(text))
         interaction = make_interaction(self.assistant)
-        with patch("safety.today_kst", return_value=self.at(21)):
+        interaction.channel = SimpleNamespace(send=AsyncMock())
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch("safety.render_pdf", AsyncMock(side_effect=SafetyError("PDF"))):
             await view.make_batch(interaction)
-        self.assertIn("여러 사람", interaction.response.send_message.await_args.args[0])
-        self.assertEqual(len(self.assistant.all_entries(1)), 15)
+        self.assertEqual(self.assistant.all_entries(1), [])
+        for expected in ("**1건**을 취합", "등록돼 있지 않아", "몰렸습니다"):
+            self.assertIn(expected, view.notice)
+        self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 1)
+        self.assertEqual(sum(item.done for item in view.scan.items), 1)
+        self.assertEqual(view.busy, "")
 
-    async def test_own_forms_first_and_lost_scans_answer(self):
+    async def test_everyone_is_shown_and_lost_scans_answer(self):
         self.assistant.save_member(1, "홍길동")
         view = self.view(self.scan(f"{SCAN_FORM}\n\n{SCAN_FORM.replace('홍길동', '이영희')}"))
-        self.assertEqual((view.words, len(view.matches())), ("홍길동", 1))
+        self.assertEqual((view.words, len(view.matches())), ("", 2))
         gone = safety.ScanGoneView()
         self.assertTrue(gone.is_persistent())
         lost = {item.custom_id for item in gone.children}
