@@ -1,8 +1,9 @@
 import io
 import os
+import time
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -141,7 +142,33 @@ class FixedEndingTests(unittest.TestCase):
         self.assertEqual(again.day_entries(1, "2026-12-21")[0]["action"], "개선 상태 확인 및 관리자에게 지도 및 조언")
 
 
-class AssistantTests(unittest.IsolatedAsyncioTestCase):
+class FakeApi:
+    async def serve_api(self, status, body):
+        self.requests = []
+
+        async def handle(request):
+            self.requests.append((dict(request.headers), await request.json()))
+            return web.json_response(body, status=status)
+
+        app = web.Application(client_max_size=20_000_000)
+        app.router.add_post("/v1/messages", handle)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.assistant.client = anthropic.AsyncAnthropic(
+            api_key="test", base_url=str(server.make_url("")).rstrip("/"), max_retries=0
+        )
+
+    def api_reply(self, text, stop_reason="end_turn"):
+        return {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "test-model",
+            "content": [{"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": text}],
+            "stop_reason": stop_reason, "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+
+
+class AssistantTests(FakeApi, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.database = Database(Path(":memory:"))
         self.session = aiohttp.ClientSession()
@@ -226,30 +253,6 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
                                 [picture("a.png")] * 6):
                 with self.assertRaises(SafetyError):
                     await self.assistant.answer(make_message("", attachments))
-
-    async def serve_api(self, status, body):
-        self.requests = []
-
-        async def handle(request):
-            self.requests.append((dict(request.headers), await request.json()))
-            return web.json_response(body, status=status)
-
-        app = web.Application(client_max_size=20_000_000)
-        app.router.add_post("/v1/messages", handle)
-        server = TestServer(app)
-        await server.start_server()
-        self.addAsyncCleanup(server.close)
-        self.assistant.client = anthropic.AsyncAnthropic(
-            api_key="test", base_url=str(server.make_url("")).rstrip("/"), max_retries=0
-        )
-
-    def api_reply(self, text, stop_reason="end_turn"):
-        return {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "test-model",
-            "content": [{"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": text}],
-            "stop_reason": stop_reason, "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-        }
 
     async def test_request_sent_through_the_real_sdk(self):
         await self.serve_api(200, self.api_reply(REPLY))
@@ -580,7 +583,7 @@ class WorkflowTests(ProgressBase):
         chunks = await self.send(self.at(22), second, "어제 9F 대차 보양 터짐")
         self.assertIn("12/21(월) 업무일지에 저장", chunks[-1])
         self.assertIn("12/21(월) 2/3건 · 그 주 2/15건", chunks[-1])
-        [question], when = self.assistant.ask.await_args.args
+        [question], when, _ = self.assistant.ask.await_args.args
         self.assertEqual(when.strftime("%m%d"), "1221")
         self.assertEqual(question["content"][0]["text"], "9F 대차 보양 터짐")
         self.assertIn("새 건은 2번부터", question["content"][1]["text"])
@@ -1150,6 +1153,168 @@ class PracticeTests(ProgressBase):
         self.assertEqual(self.assistant.all_entries(1), [])
 
 
+SCAN_FORM = (
+    "[부적합 현황공유] 1218-안전 12\n1. 작성자 : JK 홍길동\n2. 협력사명 : CHENC\n3. 위치 : P4L 7F\n"
+    "- 확인자 : 김OO 010-1234-5678\n8. 현장 불합리사항\n- 보관함 스토퍼 미체결\n9. 위반항목\n- 스토퍼 미체결"
+)
+
+
+class ScanTests(FakeApi, ProgressBase):
+    TODAY = date(2026, 12, 21)
+
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def scan(self, text):
+        return safety.scan_text(text, self.TODAY, safety.PRACTICE_MARK)
+
+    def view(self, scan):
+        self.client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: True)
+        with patch("safety.today_kst", return_value=self.at(21)):
+            view = safety.ScanView(self.client, 1, scan)
+            self.assertTrue(view.to_components())
+        view.message = SimpleNamespace(edit=AsyncMock())
+        return view
+
+    def test_forms_are_found_in_chats(self):
+        chat = (
+            "--------------- 2026년 12월 18일 금요일 ---------------\n"
+            f"[JK 홍길동] [오전 9:12] {SCAN_FORM}\n[김반장] [오전 9:13] 네 확인했습니다 01012345678\n"
+            f"[JK 홍길동] [오전 9:20] {SCAN_FORM}\n"
+            "2026년 12월 19일 오후 1:02, 김반장 : 7F 개구부 덮개 없음\n"
+            f"{SCAN_FORM.replace('1218', '1231').replace('홍길동', '이영희')}\n\n그냥 메모"
+        )
+        scan = self.scan(chat)
+        self.assertEqual(len(scan.items), 2)  # 같은 양식은 한 번만
+        first = next(item for item in scan.items if "홍길동" in item.author)
+        self.assertEqual((first.day, first.title, first.contractor), (date(2026, 12, 18), "보관함 스토퍼 미체결", "CHENC"))
+        self.assertTrue(first.text.endswith("- 스토퍼 미체결"))
+        self.assertNotIn("5678", first.text)
+        self.assertEqual(scan.items[1].day, date(2025, 12, 31))  # 아직 오지 않은 날은 작년
+        rest = safety.part_prompt(scan.parts[0])
+        for private in ("김반장", "홍길동", "5678", "스토퍼"):
+            self.assertNotIn(private, rest)
+        self.assertIn("|7F 개구부 덮개 없음", rest)
+        self.assertEqual([row[1] for row in scan.parts[0]][1], date(2026, 12, 19))
+        self.assertEqual(self.scan(f"{safety.PRACTICE_MARK} 예시\n{SCAN_FORM}\n{safety.PRACTICE_MARK}").parts, [])
+
+    def test_encodings(self):
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "cp949"):
+            self.assertEqual(safety.decode("덮개 없음".encode(encoding)), "덮개 없음", encoding)
+        self.assertIsNone(safety.decode(b"\xff\xff\x81"))
+
+    def test_hundred_thousand_lines(self):
+        line = "[김반장] [오전 9:13] 오늘 작업 전달사항입니다 확인 부탁드립니다\n"
+        text = (line * 499 + SCAN_FORM.replace("P4L", "P%dL") + "\n") * 190
+        text = text % tuple(range(190)) + "가" * 90_000
+        started = time.monotonic()
+        scan = self.scan(text)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(len(scan.items), 190)
+        self.assertTrue(all(len(safety.part_prompt(part)) < 60_000 for part in scan.parts))
+        self.assertEqual(sum("전달사항" in row[2] for part in scan.parts for row in part), 499 * 190)
+        self.assertEqual(sum(row[2].count("가") for part in scan.parts for row in part), 90_000)
+        self.assertLess(scan.dollars(safety.AI_MODELS["haiku"].prices), 1)
+
+    async def test_only_long_files_are_scanned(self):
+        def message(data, size=None, extra=()):
+            return make_message("", [make_attachment("m.txt", size=size or len(data), data=data), *extra])
+
+        self.assertIsNone(await self.assistant.open_scan(message(b"memo")))
+        self.assertIsNone(await self.assistant.open_scan(make_message("메모")))
+        long = (SCAN_FORM + "\n" + "글자입니다\n" * 3000).encode("cp949")
+        self.assertEqual(len((await self.assistant.open_scan(message(long))).items), 1)
+        self.assertTrue(await self.assistant.open_scan(message(b"memo\n" * 99_999)))
+        for bad in (message(b"memo\n" * 100_001), message(long, 10_000_001), message(long, extra=[make_attachment("a.png")])):
+            with self.assertRaises(SafetyError):
+                await self.assistant.open_scan(bad)
+
+    async def test_haiku_reads_the_rest_and_only_returns_lines(self):
+        scan = self.scan("2026-12-18\n7F 개구부 덮개 없음\n점심 뭐 먹지\n8F 소화기 없음\n바로 비치함")
+        numbers = {body: number for number, _, body in scan.parts[0]}
+        a, b = numbers["7F 개구부 덮개 없음"], numbers["8F 소화기 없음"]
+        reply = self.api_reply(f"{a}|개구부 덮개 없음\n{b}-{b + 1}|소화기 없음\n999|지어낸 것\n설명")
+        await self.serve_api(200, reply)
+        progress = AsyncMock()
+        self.assertEqual(await self.assistant.scan_rest(1, scan, progress), "")
+        body = self.requests[0][1]
+        self.assertEqual((body["model"], body["output_config"]), ("claude-haiku-5-5", {"effort": "low"}))
+        self.assertNotIn("fallbacks", body)
+        self.assertEqual({item.text for item in scan.items}, {"7F 개구부 덮개 없음", "8F 소화기 없음\n바로 비치함"})
+        self.assertEqual({item.day for item in scan.items}, {date(2026, 12, 18)})
+        self.assertEqual(scan.parts, [])
+        progress.assert_awaited_once_with(1, 1)
+
+    async def test_failed_parts_can_be_read_again(self):
+        scan = self.scan("오늘 전달사항 있습니다\n" * 12_000)
+        total = len(scan.parts)
+        self.assertGreater(total, 4)
+        self.assistant.call = AsyncMock(side_effect=["없음", SafetyError("몰렸습니다")] + ["없음"] * total)
+        self.assertEqual(await self.assistant.scan_rest(1, scan, AsyncMock()), "몰렸습니다")
+        self.assertEqual(len(scan.parts), 1)
+        self.assertEqual(await self.assistant.scan_rest(1, scan, AsyncMock()), "")
+        self.assertEqual(scan.parts, [])
+
+        scan = self.scan("오늘 전달사항 있습니다\n" * 12_000)
+        self.assistant.call = AsyncMock(side_effect=SafetyError("크레딧"))
+        view = self.view(scan)
+        await view.read_rest(make_interaction(self.assistant))
+        self.assertLessEqual(self.assistant.call.await_count, 5)
+        self.assertIn("크레딧", view.notice)
+        self.assertEqual((view.busy, len(scan.parts)), ("", total))
+
+    async def test_picked_items_go_to_their_own_day_with_haiku(self):
+        other = SCAN_FORM.replace("홍길동", "이영희").replace("7F", "8F")
+        old = SCAN_FORM.replace("1218", "0301")
+        view = self.view(self.scan(f"{SCAN_FORM}\n\n{other}\n\n{old}\n\n" + "\n".join(
+            SCAN_FORM.replace("7F", f"{n}F") for n in range(20, 40))))
+        self.assertIn("이영희", view.scan.items[1].author)
+        view.words = "이영희 12/18"
+        self.assertEqual([index for index, _ in view.matches()], [1])
+        view.words = ""
+        self.assertTrue(view.expired(view.scan.items[-1]) or view.scan.items[-1].day < date(2026, 9, 1))
+
+        self.assistant.ask = AsyncMock(return_value=REPLY)
+        interaction = make_interaction(self.assistant)
+        interaction.channel = SimpleNamespace(send=AsyncMock())
+        interaction.data = {"values": ["1"]}
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await view.pick(interaction)
+            self.assertEqual(view.notice, "")
+        self.assertEqual(self.assistant.ask.await_args.args[2], "haiku")
+        self.assertIn("8F", str(self.assistant.ask.await_args.args[0]))
+        self.assertTrue(self.assistant.day_entries(1, "2026-12-18"))
+        self.assertEqual(self.assistant.day_entries(1, "2026-12-21"), [])
+        self.assertTrue(view.scan.items[1].done)
+        self.assertGreater(interaction.channel.send.await_count, 1)
+
+        view.busy = "처리 중"
+        blocked = make_interaction(self.assistant)
+        await view.read_rest(blocked)
+        blocked.response.send_message.assert_awaited_once()
+        view.busy = ""
+        await view.send_file(interaction)
+        self.assertIn("23건", interaction.followup.send.await_args.args[0])
+        await view.on_timeout()
+        self.assertTrue(view.to_components())
+
+    async def test_own_forms_first_and_lost_scans_answer(self):
+        self.assistant.save_member(1, "홍길동")
+        view = self.view(self.scan(f"{SCAN_FORM}\n\n{SCAN_FORM.replace('홍길동', '이영희')}"))
+        self.assertEqual((view.words, len(view.matches())), ("홍길동", 1))
+        gone = safety.ScanGoneView()
+        self.assertTrue(gone.is_persistent())
+        lost = {item.custom_id for item in gone.children}
+        used = {item.custom_id for item in view.walk_children() if hasattr(item, "custom_id")}
+        self.assertLessEqual(used, lost)
+        interaction = make_interaction(self.assistant)
+        await gone.children[0].callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+
+
 class MemberTests(BackupBase):
     def member_client(self, dm=None):
         client = self.start(dm or FakeDM())
@@ -1322,9 +1487,22 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             await on_message(from_bot)
         self.assertEqual([call.args[0].author.id for call in handle.await_args_list], [1, 2, 3])
 
+    async def test_long_file_opens_the_scan_screen(self):
+        client = ShuffleBot()
+        scan = safety.scan_text(SCAN_FORM, date(2026, 12, 21), safety.PRACTICE_MARK)
+        client.safety = SimpleNamespace(answer=AsyncMock(), open_scan=AsyncMock(return_value=scan), members=dict)
+        message = make_message("", [make_attachment("chat.txt")])
+        await client.handle_safety_dm(message)
+        view = message.channel.send.await_args.kwargs["view"]
+        self.assertIsInstance(view, safety.ScanView)
+        self.assertIs(view.message, message.channel.send.return_value)
+        client.safety.answer.assert_not_awaited()
+
     async def test_reply_buttons_and_errors(self):
         client = ShuffleBot()
-        client.safety = SimpleNamespace(answer=AsyncMock(return_value=split_reply(REPLY)))
+        client.safety = SimpleNamespace(
+            answer=AsyncMock(return_value=split_reply(REPLY)), open_scan=AsyncMock(return_value=None), members=dict
+        )
         message = make_message("메모")
         await client.handle_safety_dm(message)
         views = [call.kwargs["view"] for call in message.channel.send.await_args_list]

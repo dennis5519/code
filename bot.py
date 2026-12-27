@@ -19,6 +19,7 @@ load_dotenv()
 
 from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     MAX_BACKUP_BYTES,
+    ScanGoneView, ScanView,
     JournalButton, JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError,
     SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
     search_words, send_chunks,
@@ -1005,6 +1006,7 @@ class ShuffleBot(commands.Bot):
         self.add_view(CodeDMView(self, {"id": 0, "code": "TEST2026"}))
         self.add_view(SafetyReplyView(self))
         self.add_view(JournalRestoreView(self))
+        self.add_view(ScanGoneView())
         synced_commands = await self.tree.sync()
         log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
@@ -1702,6 +1704,11 @@ class ShuffleBot(commands.Bot):
             return
         try:
             async with message.channel.typing():
+                scan = await self.safety.open_scan(message)
+                if scan:
+                    view = ScanView(self, message.author.id, scan)
+                    view.message = await message.channel.send(view=view)
+                    return
                 chunks = await self.safety.answer(message)
         except SafetyError as error:
             await message.reply(f"⚠️ {error}", mention_author=False)

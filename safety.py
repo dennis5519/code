@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sys
+import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -18,6 +19,9 @@ import aiohttp
 import discord
 
 from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
+from safety_scan import (
+    MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, SCAN_PROMPT, Found, Scan, decode, part_prompt, read_answer, scan_text,
+)
 
 log = logging.getLogger("safety")
 
@@ -51,7 +55,11 @@ WON_PER_DOLLAR = 1400  # 화면에 대략의 원화를 보여 주기 위한 값
 MAX_IMAGES = 5
 MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_EDGE = 2576
-MAX_TEXT_FILE_BYTES = 20_000
+MAX_TEXT_FILE_BYTES = 20_000  # 이보다 큰 글은 스캔으로 넘긴다.
+SCAN_MODEL = "haiku"
+SCAN_AT_ONCE = 3
+SCAN_PICKS = 5
+SCAN_PAGE = 10
 MAX_CHUNK = 1900
 DAILY_LIMIT = max(1, int(os.getenv("SAFETY_DAILY_LIMIT", "60")))
 
@@ -60,7 +68,6 @@ HAZARD_TYPES = (
     "감전", "화재", "폭발", "이상온도 접촉", "화학물질 누출", "접촉", "산소결핍", "기타",
 )
 FORBIDDEN_WORDS = ("샵장", "정리정돈", "체크리스트", "SOP", "실명제")
-PHONE_RE = re.compile(r"(?<!\d)(?:\+?82[-.\s]?0?|0)1[016789][-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)")
 
 SYSTEM_PROMPT = """너는 건설현장 안전감시단의 부적합 카톡과 안전점검일지 작성을 돕는 봇이다.
 목표는 사용자가 현장에서 직접 본 것을 짧게 보내면, 바로 쓸 수 있는 문구로 빠르게 바꿔주는 것이다.
@@ -1615,9 +1622,12 @@ class SafetyAssistant:
                 if attachment.size > MAX_TEXT_FILE_BYTES:
                     raise SafetyError("글이 너무 깁니다. 나눠서 보내 주세요.")
                 try:
-                    texts.append((await attachment.read()).decode("utf-8-sig").strip())
-                except (UnicodeDecodeError, discord.HTTPException) as error:
-                    raise SafetyError("텍스트 파일을 읽지 못했습니다. 내용을 붙여넣어 주세요.") from error
+                    content = decode(await attachment.read())
+                except discord.HTTPException as error:
+                    raise SafetyError("텍스트 파일을 받지 못했습니다. 다시 보내 주세요.") from error
+                if content is None:
+                    raise SafetyError("텍스트 파일을 읽지 못했습니다. 내용을 붙여넣어 주세요.")
+                texts.append(content.strip())
             else:
                 raise SafetyError("글과 사진만 읽을 수 있습니다. 메모나 카톡 캡처를 보내 주세요.")
         if len(images) > MAX_IMAGES:
@@ -1630,11 +1640,96 @@ class SafetyAssistant:
             text = f"[캡처 {len(images)}장]\n{text}".strip()
         return text, blocks
 
+    def require_key(self) -> None:
+        if not os.getenv("ANTHROPIC_API_KEY", "").strip():
+            raise SafetyError("AI 키가 아직 없습니다. 호스팅 환경설정에 `ANTHROPIC_API_KEY`를 넣고 재시작해 주세요.")
+
+    async def open_scan(self, message: discord.Message) -> Scan | None:
+        """Scan a long text file. Return None when the message has none."""
+        files = [item for item in message.attachments if item.filename.lower().endswith(".txt")]
+        if not any(item.size > MAX_TEXT_FILE_BYTES for item in files):
+            return None
+        if len(message.attachments) > 1:
+            raise SafetyError("긴 글 파일은 하나씩 보내 주세요.")
+        if files[0].size > MAX_SCAN_BYTES:
+            raise SafetyError(f"파일이 너무 큽니다. {MAX_SCAN_BYTES // 1_000_000}MB 이하로 나눠서 보내 주세요.")
+        try:
+            data = await files[0].read()
+        except discord.HTTPException as error:
+            raise SafetyError("파일을 받지 못했습니다. 다시 보내 주세요.") from error
+        text = decode(data)
+        if text is None:
+            raise SafetyError("파일의 글자를 읽지 못했습니다. 메모장에서 UTF-8로 다시 저장해 주세요.")
+        lines = text.count("\n") + 1
+        if lines > MAX_SCAN_LINES:
+            raise SafetyError(f"{lines:,}줄입니다. {MAX_SCAN_LINES:,}줄 이하로 나눠서 보내 주세요.")
+        scan = await asyncio.to_thread(scan_text, text, today_kst().date(), PRACTICE_MARK)
+        if not scan.items and not scan.parts:
+            raise SafetyError("파일에 읽을 글이 없습니다.")
+        return scan
+
+    async def scan_rest(self, user_id: int, scan: Scan, progress) -> str:
+        """Let the cheapest model read the parts code could not. Parts that fail stay for another try."""
+        self.require_key()
+        self.use_quota(user_id, today_kst().strftime("%Y-%m-%d"))
+        waiting, total, errors = list(scan.parts), len(scan.parts), []
+
+        async def read(part) -> None:
+            messages = [{"role": "user", "content": part_prompt(part)}]
+            answer = await self.call(SCAN_MODEL, SCAN_PROMPT, messages, "low")
+            for item in read_answer(part, answer):
+                scan.add(item)
+            scan.parts.remove(part)
+            scan.read += 1
+            await progress(total - len(scan.parts), total)
+
+        async def work() -> None:
+            while waiting:
+                part = waiting.pop(0)
+                try:
+                    await read(part)
+                except SafetyError as error:
+                    errors.append(str(error))
+                    if len(errors) >= SCAN_AT_ONCE:
+                        waiting.clear()  # 키나 크레딧 문제면 나머지도 실패하므로 그만둔다.
+
+        try:
+            await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
+        finally:
+            waiting.clear()
+            scan.sort()
+        return errors[-1] if errors else ""
+
+    async def convert_found(self, user_id: int, items: list[Found]) -> list[str]:
+        """Write the picked findings into the journal of the day each one belongs to."""
+        async with self.lock(user_id):
+            self.require_key()
+            now = today_kst()
+            days: dict[date | None, list[Found]] = {}
+            for item in items:
+                days.setdefault(None if item.day == now.date() else item.day, []).append(item)
+            chunks = []
+            for target, group in sorted(days.items(), key=lambda pair: pair[0] or now.date()):
+                text = "\n\n".join(item.text for item in group)
+                try:
+                    self.use_quota(user_id, now.strftime("%Y-%m-%d"))
+                    if target:
+                        chunks += await self.answer_for_past_day(user_id, now, target, text, [], SCAN_MODEL)
+                    else:
+                        chunks += await self.answer_for_today(user_id, now, text, [], SCAN_MODEL)
+                except SafetyError as error:
+                    if not chunks:
+                        raise
+                    chunks.append(f"⚠️ {day_label((target or now.date()).isoformat())} 것은 만들지 못했습니다. {error}")
+                    break
+                for item in group:
+                    item.done = True
+            return chunks
+
     async def answer(self, message: discord.Message) -> list[str]:
         user_id = message.author.id
         async with self.lock(user_id):
-            if not os.getenv("ANTHROPIC_API_KEY", "").strip():
-                raise SafetyError("AI 키가 아직 없습니다. 호스팅 환경설정에 `ANTHROPIC_API_KEY`를 넣고 재시작해 주세요.")
+            self.require_key()
             now = today_kst()
             day = now.strftime("%Y-%m-%d")
             text, images = await self.read_message(message)
@@ -1644,28 +1739,34 @@ class SafetyAssistant:
             self.use_quota(user_id, day)
             if target:
                 return await self.answer_for_past_day(user_id, now, target, text, images)
-            history = self.history(user_id, day)
-            history.append({"role": "user", "content": [*images, {"type": "text", "text": text}]})
-            if "추천" in text and (used := self.week_hazards(user_id, now)):
-                summary = ", ".join(f"{hazard} {total}건" for hazard, total in used.items())
-                history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
-            place = self.place(user_id)
-            fixed = " · ".join(filter(None, place.values()))
-            if fixed:
-                history[-1]["content"].append({"type": "text", "text": (
-                    f"[참고] 사용자가 오늘 고정한 위치: {place['location'] or '없음'}, 업체: {place['contractor'] or '없음'}. "
-                    "입력에 위치나 업체가 없는 새 건에만 이 값을 쓰고, 입력에 적힌 값이 있으면 그것을 쓴다. "
-                    "이 값으로 채운 것은 확인사항에서 묻지 않는다."
-                )})
-            if hint := self.contact_hint(user_id, f"{text} {place['contractor']}"):
-                history[-1]["content"].append({"type": "text", "text": hint})
-            answer = review_output(await self.ask(history, now))
-            answer, contact_notes = self.apply_contacts(user_id, text, answer)
-            self.save_turn(user_id, day, text, answer)
-            notes = self.finish(user_id, day, text, answer) + contact_notes
-            if any(value and value not in text for value in place.values()) and any(parse_entries(answer).values()):
-                notes.append(f"메모에 없는 위치·업체는 고정한 값({fixed})으로 채웁니다. 다른 곳이면 알려 주세요.")
-            return self.layout(user_id, answer, self.status_text(user_id, now), notes)
+            return await self.answer_for_today(user_id, now, text, images)
+
+    async def answer_for_today(
+        self, user_id: int, now: datetime, text: str, images: list, key: str | None = None
+    ) -> list[str]:
+        day = now.strftime("%Y-%m-%d")
+        history = self.history(user_id, day)
+        history.append({"role": "user", "content": [*images, {"type": "text", "text": text}]})
+        if "추천" in text and (used := self.week_hazards(user_id, now)):
+            summary = ", ".join(f"{hazard} {total}건" for hazard, total in used.items())
+            history[-1]["content"].append({"type": "text", "text": f"[참고] 이번 주 재해유형: {summary}"})
+        place = self.place(user_id)
+        fixed = " · ".join(filter(None, place.values()))
+        if fixed:
+            history[-1]["content"].append({"type": "text", "text": (
+                f"[참고] 사용자가 오늘 고정한 위치: {place['location'] or '없음'}, 업체: {place['contractor'] or '없음'}. "
+                "입력에 위치나 업체가 없는 새 건에만 이 값을 쓰고, 입력에 적힌 값이 있으면 그것을 쓴다. "
+                "이 값으로 채운 것은 확인사항에서 묻지 않는다."
+            )})
+        if hint := self.contact_hint(user_id, f"{text} {place['contractor']}"):
+            history[-1]["content"].append({"type": "text", "text": hint})
+        answer = review_output(await self.ask(history, now, key))
+        answer, contact_notes = self.apply_contacts(user_id, text, answer)
+        self.save_turn(user_id, day, text, answer)
+        notes = self.finish(user_id, day, text, answer) + contact_notes
+        if any(value and value not in text for value in place.values()) and any(parse_entries(answer).values()):
+            notes.append(f"메모에 없는 위치·업체는 고정한 값({fixed})으로 채웁니다. 다른 곳이면 알려 주세요.")
+        return self.layout(user_id, answer, self.status_text(user_id, now), notes)
 
     def finish(self, user_id: int, day: str, question: str, answer: str) -> list[str]:
         """Save the entries of an answer and return everything the code noticed about them."""
@@ -1686,7 +1787,9 @@ class SafetyAssistant:
             self.connection.execute("INSERT OR IGNORE INTO safety_alerts(user_id) VALUES(?)", (user_id,))
         return notes
 
-    async def answer_for_past_day(self, user_id: int, now: datetime, target: date, text: str, images: list) -> list[str]:
+    async def answer_for_past_day(
+        self, user_id: int, now: datetime, target: date, text: str, images: list, key: str | None = None
+    ) -> list[str]:
         """Write or edit an earlier day's log. The log itself is the context, not today's conversation."""
         day = target.isoformat()
         rows = self.day_entries(user_id, day)
@@ -1699,14 +1802,25 @@ class SafetyAssistant:
         when = datetime(target.year, target.month, target.day, 12, tzinfo=KST)
         if hint := self.contact_hint(user_id, text):
             content.append({"type": "text", "text": hint})
-        answer = review_output(await self.ask([{"role": "user", "content": content}], when))
+        answer = review_output(await self.ask([{"role": "user", "content": content}], when, key))
         answer, contact_notes = self.apply_contacts(user_id, text, answer)
         notes = self.finish(user_id, day, text, answer) + contact_notes
         if any(parse_entries(answer).values()):
             notes.insert(0, f"{day_label(day)} 업무일지에 저장했습니다.")
         return self.layout(user_id, answer, self.status_text(user_id, when), notes)
 
-    async def ask(self, messages: list[dict], now: datetime) -> str:
+    async def ask(self, messages: list[dict], now: datetime, key: str | None = None) -> str:
+        options = {}
+        if all(block["type"] == "text" for block in messages[-1]["content"]):
+            # 사진은 다음 요청에 다시 보내지 않으므로, 사진이 있으면 추가 요금이 드는 대화 캐시를 만들지 않는다.
+            options["cache_control"] = {"type": "ephemeral"}
+        system = [
+            {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": f"오늘 날짜: {now:%Y-%m-%d} (MMDD는 {now:%m%d})"},
+        ]
+        return await self.call(key or self.model_key(), system, messages, "medium", **options)
+
+    async def call(self, key: str, system: list | str, messages: list[dict], effort: str, **options) -> str:
         try:
             # 이 기능을 쓸 때만 불러와 평소 메모리를 아낀다(약 60MB).
             import anthropic
@@ -1714,22 +1828,16 @@ class SafetyAssistant:
             raise SafetyError("`anthropic` 패키지가 없습니다. 호스팅에서 requirements.txt를 다시 설치해 주세요.") from error
         if self.client is None:
             self.client = anthropic.AsyncAnthropic(timeout=120, max_retries=2)
-        key = self.model_key()
         model = AI_MODELS[key]
-        options = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"} if model.fallback else {}
-        if all(block["type"] == "text" for block in messages[-1]["content"]):
-            # 사진은 다음 요청에 다시 보내지 않으므로, 사진이 있으면 추가 요금이 드는 대화 캐시를 만들지 않는다.
-            options["cache_control"] = {"type": "ephemeral"}
+        if model.fallback:
+            options |= {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
         try:
             response = await self.client.beta.messages.create(
                 model=model.id,
                 max_tokens=16000,
-                output_config={"effort": "medium"},
+                output_config={"effort": effort},
                 **options,
-                system=[
-                    {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
-                    {"type": "text", "text": f"오늘 날짜: {now:%Y-%m-%d} (MMDD는 {now:%m%d})"},
-                ],
+                system=system,
                 messages=messages,
             )
         except anthropic.AuthenticationError as error:
@@ -2007,6 +2115,261 @@ class ImproveView(discord.ui.LayoutView):
             children.append(text("✅ 모두 확인했습니다."))
         children.append(discord.ui.ActionRow(JournalMenuButton("home")))
         self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+
+class ScanFilterModal(discord.ui.Modal):
+    def __init__(self, view: "ScanView"):
+        super().__init__(title="골라 보기", timeout=900)
+        self.view = view
+        self.words = discord.ui.TextInput(
+            default=view.words or None, placeholder="예: 홍길동  또는  CHENC 12/22", required=False, max_length=60
+        )
+        self.add_item(discord.ui.Label(text="이름, 업체, 날짜, 단어", description="비우면 전부 보여 줍니다.",
+                                       component=self.words))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.view.words, self.view.page = one_line(self.words.value, 60), 0
+        self.view.build()
+        await interaction.response.edit_message(view=self.view)
+
+
+SCAN_BUTTONS = {
+    "prev": ("이전", "◀️"), "next": ("다음", "▶️"), "filter": ("골라 보기", "🔎"),
+    "file": ("전체 결과 파일", "📄"), "ai": ("나머지 글도 AI로 찾기", "🤖"),
+}
+
+
+class ScanButton(discord.ui.Button):
+    def __init__(self, action: str, run, disabled: bool = False):
+        label, emoji = SCAN_BUTTONS[action]
+        super().__init__(
+            label=label, emoji=emoji, custom_id=f"safety:v1:scan:{action}", disabled=disabled,
+            style=discord.ButtonStyle.primary if action == "ai" else discord.ButtonStyle.secondary,
+        )
+        self.run = run
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.run(interaction)
+
+
+class ScanSelect(discord.ui.Select):
+    def __init__(self, options: list[discord.SelectOption], run):
+        super().__init__(
+            custom_id="safety:v1:scan:pick", options=options, max_values=min(SCAN_PICKS, len(options)),
+            placeholder=f"✍️ 본인 것 고르기 → 업무일지로 (최대 {SCAN_PICKS}건)",
+        )
+        self.run = run
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.run(interaction)
+
+
+class ScanGoneView(discord.ui.View):
+    """Answers the buttons of scans that were lost. Scans live in memory only."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        for action in SCAN_BUTTONS:
+            self.add_item(ScanButton(action, self.gone))
+        self.add_item(ScanSelect([discord.SelectOption(label="-")], self.gone))
+
+    async def gone(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message("스캔 결과가 만료됐습니다. 파일을 다시 보내 주세요.", ephemeral=True)
+
+
+class ScanView(discord.ui.LayoutView):
+    """What a long file contains. Nothing reaches the journal until the user picks it."""
+
+    def __init__(self, bot, user_id: int, scan: Scan):
+        super().__init__(timeout=1800)
+        self.bot, self.user_id, self.scan = bot, user_id, scan
+        self.message: discord.Message | None = None
+        self.page = 0
+        self.busy = self.notice = ""
+        # 여러 사람이 있는 대화에서는 본인 양식부터 보여 준다.
+        name = bot.safety.members().get(user_id, "")
+        self.words = name if name and any(name in item.author for item in scan.items) else ""
+        self.build()
+
+    def matches(self) -> list[tuple[int, Found]]:
+        words = self.words.lower().split()
+        return [
+            (index, item) for index, item in enumerate(self.scan.items)
+            if all(
+                word in f"{item.day:%m/%d} {item.text} {item.title}".lower() if item.day
+                else word in f"{item.text} {item.title}".lower()
+                for word in words
+            )
+        ]
+
+    def when(self, item: Found) -> str:
+        return f"{item.day:%m/%d}" if item.day else "날짜 없음"
+
+    def expired(self, item: Found) -> bool:
+        return bool(item.day) and not 0 <= (today_kst().date() - item.day).days <= JOURNAL_DAYS
+
+    def build(self) -> None:
+        self.clear_items()
+        text, row, line = discord.ui.TextDisplay, discord.ui.ActionRow, discord.ui.Separator
+        scan, found = self.scan, self.matches()
+        pages = max(1, -(-len(found) // SCAN_PAGE))
+        self.page = min(max(self.page, 0), pages - 1)
+        shown = found[self.page * SCAN_PAGE:(self.page + 1) * SCAN_PAGE]
+        by_ai = sum(item.by_ai for item in scan.items)
+        head = f"# 📂 긴 글 스캔\n**{scan.total:,}줄**　📨 양식 **{len(scan.items) - by_ai:,}건**"
+        if scan.read:
+            head += f"　🤖 AI가 찾은 것 **{by_ai:,}건**"
+        if self.words:
+            head += f"\n🔎 **{discord.utils.escape_markdown(self.words)}** {len(found):,}건만 보는 중"
+        children = [text(head)]
+        if self.notice:
+            children.append(text(self.notice))
+        if self.busy:
+            children.append(text(self.busy))
+        children.append(line())
+        lines, options = [], []
+        for index, item in shown:
+            title = discord.utils.escape_markdown(one_line(item.title, 40))
+            detail = " · ".join(filter(None, (one_line(item.contractor, 25), one_line(item.author, 20))))
+            state = "✅ " if item.done else "🔒 " if self.expired(item) else ""
+            lines.append(f"{state}**{self.when(item)}**　{title}\n-# {discord.utils.escape_markdown(detail) or 'AI가 찾은 글'}")
+            if not item.done and not self.expired(item):
+                options.append(discord.SelectOption(
+                    label=f"{self.when(item)} {one_line(item.title, 60)}", value=str(index),
+                    description=detail or one_line(item.text, 80) or None,
+                ))
+        if not shown:
+            lines.append("찾은 것이 없습니다." + (" `골라 보기`를 비우면 전부 나옵니다." if self.words else ""))
+        if any(self.expired(item) for _, item in shown):
+            lines.append(f"-# 🔒 {JOURNAL_DAYS}일이 지났거나 날짜가 맞지 않아 저장할 수 없습니다.")
+        children.append(text("\n".join(lines)))
+        if options and not self.busy:
+            children.append(row(ScanSelect(options, self.pick)))
+        busy = bool(self.busy)
+        children += [text(f"-# {self.page + 1} / {pages}쪽"), row(
+            ScanButton("prev", self.turn_back, busy or self.page == 0),
+            ScanButton("next", self.turn_on, busy or self.page >= pages - 1),
+            ScanButton("filter", self.open_filter, busy or not scan.items),
+            ScanButton("file", self.send_file, busy or not scan.items),
+        )]
+        if scan.parts and not busy:
+            dollars = scan.dollars(AI_MODELS[SCAN_MODEL].prices)
+            price = "$0.01 미만" if dollars < 0.01 else f"약 ${dollars:.2f}"
+            minutes = max(1, round(len(scan.parts) / SCAN_AT_ONCE / 6))
+            children += [
+                line(), row(ScanButton("ai", self.read_rest)),
+                text(
+                    f"-# 양식이 아닌 글을 가장 저렴한 Haiku가 읽습니다. 예상 요금 **{price}**, {minutes}분 이상 걸릴 수 있습니다.\n"
+                    "-# 대화 내용이 AI로 전송됩니다. 보낸 사람 이름과 전화번호는 뺍니다."
+                ),
+            ]
+        self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.user_id and self.bot.can_use_safety(self.user_id):
+            return True
+        await interaction.response.send_message("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
+        return False
+
+    async def show(self) -> None:
+        self.build()
+        if self.message:
+            try:
+                # AI가 읽는 동안 15분이 넘으면 버튼 응답은 만료되므로 메시지를 직접 고친다.
+                await self.message.edit(view=self)
+            except discord.HTTPException as error:
+                log.warning("스캔 화면 수정 실패: HTTP %s", error.status)
+
+    async def turn(self, interaction: discord.Interaction, step: int) -> None:
+        self.page += step
+        self.build()
+        await interaction.response.edit_message(view=self)
+
+    async def turn_back(self, interaction: discord.Interaction) -> None:
+        await self.turn(interaction, -1)
+
+    async def turn_on(self, interaction: discord.Interaction) -> None:
+        await self.turn(interaction, 1)
+
+    async def open_filter(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ScanFilterModal(self))
+
+    async def send_file(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        found = [item for _, item in self.matches()]
+        body = "\r\n\r\n".join(
+            f"[{index}] {item.day or '날짜 없음'} {item.title}\n{item.text}".replace("\n", "\r\n")
+            for index, item in enumerate(found, 1)
+        )
+        file = discord.File(io.BytesIO(body.encode("utf-8-sig")), "스캔결과.txt")
+        await interaction.followup.send(f"📄 찾은 {len(found):,}건입니다.", file=file)
+
+    async def start(self, interaction: discord.Interaction, busy: str) -> bool:
+        """Lock the screen while the AI works, so a second tap does not pay twice."""
+        if self.busy:
+            await interaction.response.send_message("아직 처리 중입니다. 잠시만 기다려 주세요.", ephemeral=True)
+            return False
+        self.busy, self.notice = busy, ""
+        await interaction.response.defer()
+        await self.show()
+        return True
+
+    async def read_rest(self, interaction: discord.Interaction) -> None:
+        if not await self.start(interaction, "🤖 AI가 읽는 중입니다..."):
+            return
+        shown = 0.0
+
+        async def progress(done: int, total: int) -> None:
+            nonlocal shown
+            if time.monotonic() - shown >= 5:
+                shown = time.monotonic()
+                self.busy = f"🤖 AI가 읽는 중입니다. **{done} / {total}**"
+                await self.show()
+
+        try:
+            error = await self.bot.safety.scan_rest(self.user_id, self.scan, progress)
+            if error:
+                self.notice = f"⚠️ {len(self.scan.parts)}묶음은 읽지 못했습니다. {error}\n버튼을 다시 누르면 그 부분만 읽습니다."
+            else:
+                self.notice = "✅ AI가 끝까지 읽었습니다. 빠뜨린 것이 있을 수 있으니 확인해 주세요."
+                self.words = ""
+        except SafetyError as problem:
+            self.notice = f"⚠️ {problem}"
+        except Exception:
+            log.exception("긴 글 스캔 실패")
+            self.notice = "⚠️ 처리 중 오류가 났습니다. 다시 눌러 주세요."
+        finally:
+            self.busy = ""
+            await self.show()
+
+    async def pick(self, interaction: discord.Interaction) -> None:
+        items = [self.scan.items[int(value)] for value in interaction.data["values"]]
+        if not await self.start(interaction, f"✍️ {len(items)}건을 업무일지로 만드는 중입니다..."):
+            return
+        try:
+            chunks = await self.bot.safety.convert_found(self.user_id, items)
+            if any(item.day is None for item in items):
+                chunks.append("⚠ 날짜를 알 수 없는 것은 **오늘** 일지에 넣었습니다. 다른 날이면 지우고 `12/22 메모`처럼 보내 주세요.")
+            await send_chunks(self.bot, interaction.channel.send, chunks)
+        except SafetyError as problem:
+            self.notice = f"⚠️ {problem}"
+        except Exception:
+            log.exception("스캔한 부적합 변환 실패")
+            self.notice = "⚠️ 처리 중 오류가 났습니다. 다시 골라 주세요."
+        finally:
+            self.busy = ""
+            await self.show()
+
+    async def on_timeout(self) -> None:
+        if self.busy:
+            return
+        self.clear_items()
+        self.add_item(discord.ui.TextDisplay("📂 스캔 결과가 만료됐습니다. 다시 보려면 파일을 다시 보내 주세요."))
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 class SearchView(discord.ui.LayoutView):
@@ -2895,7 +3258,8 @@ class SafetyGuideView(discord.ui.LayoutView):
             line(),
             text(
                 "### 🔍 버튼으로 찾고 쓰기\n작업을 고르면 **볼 것 5개**가 나오고, 본 것을 고르면 **일지와 카톡 양식**이 됩니다.\n"
-                "`찾기`　이 화면 열기\n`오늘 작업: 덕트, 용접`　오늘 작업에 맞춰 보기"
+                "`찾기`　이 화면 열기\n`오늘 작업: 덕트, 용접`　오늘 작업에 맞춰 보기\n"
+                "`긴 메모장 파일(.txt)`　10만 줄까지 부적합만 골라내기"
             ),
             discord.ui.ActionRow(JournalMenuButton("find")),
             line(),
