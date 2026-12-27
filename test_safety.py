@@ -1386,11 +1386,11 @@ class ScanTests(FakeApi, ProgressBase):
         sent = [call.args[0] for call in interaction.channel.send.await_args_list]
         self.assertTrue(all(len(text) <= 2000 for text in sent))
         self.assertEqual("".join(sent).count("**점검내용**"), 15)
-        self.assertIn("작성 이영희", "".join(sent))
+        self.assertNotIn("이영희", "".join(sent))
         self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 2)
-        self.assertIn("작성 이영희", str(render.await_args.args[0]))
+        self.assertNotIn("이영희", str(render.await_args.args[0]))
 
-        # 모두 원래 날짜의 업무일지와 건수에 들어가고, 다른 사람 것에는 작성자가 남는다.
+        # 모두 원래 날짜의 업무일지와 건수에 들어가고, 작성자는 저장만 하고 보여 주지 않는다.
         rows = self.assistant.all_entries(1)
         self.assertEqual(len(rows), 15)
         self.assertIn("건수 **+15**", view.notice)
@@ -1400,14 +1400,10 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertEqual(self.assistant.counts(1, self.at(18))[1], 15)
         row = next(row for row in rows if row["finder"])
         day_rows = self.assistant.day_entries(1, row["day"])
-        self.assertIn("(작성 이영희)", safety.journal_text(row["day"], day_rows))
-        self.assertIn("작성 이영희", str(safety.pdf_data(day_rows, "일지")))
+        self.assertNotIn("이영희", safety.journal_text(row["day"], day_rows))
+        self.assertNotIn("이영희", str(safety.pdf_data(day_rows, "일지")))
         shown = safety.JournalDayView(self.client, 1, row["day"])
-        self.assertIn("작성 이영희", str(shown.to_components()))
-        from openpyxl import load_workbook
-        book = safety.build_workbook(rows, self.at(18))
-        self.assertEqual({cell.value or "" for cell in load_workbook(io.BytesIO(book))["전체"]["L"]}, {"작성자", "", "이영희"})
-
+        self.assertNotIn("이영희", str(shown.to_components()))
         # 보관 파일에도 남고, 작성자 칸이 없던 옛 파일도 읽는다.
         with patch("safety.today_kst", return_value=self.at(21)):
             data = self.assistant.export_user(1)

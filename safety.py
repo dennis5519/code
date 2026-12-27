@@ -598,7 +598,6 @@ def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
             tags = [day_label(day)] if row["kind"] == OTHER_KIND else []
             tags += ["개선 확인"] if row["improved"] else []
             tags += ["조치 초안"] if row["draft"] else []
-            tags += [f"작성 {row['finder']}"] if row["finder"] else []
             fields = [
                 ("점검내용", row["inspection"] or "(문구를 저장하기 전에 만든 건입니다)"),
                 ("재해유형 · 협력사명", f"{row['hazard']} · {row['contractor'] or '-'}"),
@@ -642,7 +641,7 @@ def build_workbook(rows: list, now: datetime) -> bytes:
     from openpyxl.styles import Alignment, Font, PatternFill
 
     columns = (("날짜", 12), ("요일", 6), ("번호", 6), ("구분", 12), ("제목", 20), ("점검내용", 60),
-               ("재해유형", 14), ("협력사명", 16), ("조치결과", 60), ("개선 확인", 11), ("비고", 16), ("작성자", 12))
+               ("재해유형", 14), ("협력사명", 16), ("조치결과", 60), ("개선 확인", 11), ("비고", 16))
     workbook = Workbook()
     workbook.remove(workbook.active)
     sheets = [("이번 주", week_start(now), MAIN_KIND), ("전체", "", MAIN_KIND)]
@@ -657,10 +656,10 @@ def build_workbook(rows: list, now: datetime) -> bytes:
             sheet.append([
                 row["day"], "월화수목금토일"[date.fromisoformat(row["day"]).weekday()], row["number"], row["kind"],
                 row["title"], row["inspection"], row["hazard"], row["contractor"], row["action"],
-                "O" if row["improved"] else "", "조치 초안" if row["draft"] else "", row["finder"],
+                "O" if row["improved"] else "", "조치 초안" if row["draft"] else "",
             ])
         for index, (_, width) in enumerate(columns):
-            sheet.column_dimensions["ABCDEFGHIJKL"[index]].width = width
+            sheet.column_dimensions["ABCDEFGHIJK"[index]].width = width
         for cells in sheet.iter_rows():
             for cell in cells:
                 if isinstance(cell.value, str):
@@ -692,7 +691,7 @@ def journal_text(day: str, rows, kind: str = MAIN_KIND) -> str:
     kept = [row for row in rows if row["kind"] == kind and row["duplicate_of"] is None]
     parts = [f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]}) 안전점검일지", f"[{kind}]"]
     parts += [
-        f"{i}. {row['title'] or row['hazard']}{f' (작성 {row["finder"]})' if row['finder'] else ''}\n{entry_text(row)}"
+        f"{i}. {row['title'] or row['hazard']}\n{entry_text(row)}"
         for i, row in enumerate(kept, 1)
     ]
     return "\n\n".join(parts)
@@ -929,7 +928,7 @@ class SafetyAssistant:
             ("action", "TEXT NOT NULL DEFAULT ''"),
             ("draft", "INTEGER NOT NULL DEFAULT 0"),
             ("duplicate_of", "INTEGER"),
-            ("finder", "TEXT NOT NULL DEFAULT ''"),  # 다른 사람이 찾은 것을 취합했을 때만 적는다.
+            ("finder", "TEXT NOT NULL DEFAULT ''"),  # 다른 사람이 찾은 것의 작성자. 화면에는 보이지 않는다.
             ("improved", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
@@ -2205,15 +2204,11 @@ class ImproveView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*children, accent_color=discord.Color.from_rgb(255, 176, 0)))
 
 
-def found_line(row: dict) -> str:
-    return day_label(row["day"]) + (f" · 작성 {row['finder']}" if row["finder"] else "")
-
-
 def collected_blocks(rows: list[dict]) -> list[str]:
     escape = discord.utils.escape_markdown
     return [
         f"### {row['number']}. {escape(row['title'] or row['hazard'])}\n"
-        f"-# {escape(found_line(row))}\n"
+        f"-# {day_label(row['day'])}\n"
         + "\n".join(
             f"* **{name}**: {value}" for name, value in (
                 ("점검내용", row["inspection"]), ("재해유형", row["hazard"]), ("협력사명", row["contractor"]),
@@ -2385,7 +2380,7 @@ class ScanView(discord.ui.LayoutView):
                 row(ScanButton("batch", self.make_batch)),
                 text(
                     f"-# 후보 **{ready:,}건**(다른 사람 것 포함) 중 일지로 만들 만한 것만 최근 것부터 고릅니다.\n"
-                    "-# 업무일지, 건수, PDF에 바로 들어가고 다른 사람 것에는 작성자가 표시됩니다."
+                    "-# 업무일지, 건수, PDF에 바로 들어갑니다."
                 ),
             ]
         busy = bool(self.busy)
@@ -2560,7 +2555,7 @@ class ScanView(discord.ui.LayoutView):
         for chunk in chunks:
             await channel.send(chunk[:2000], suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none())
         plain = "\r\n\r\n".join(
-            f"{row['number']}. {row['title'] or row['hazard']}\n{found_line(row)}\n{entry_text(row)}"
+            f"{row['number']}. {row['title'] or row['hazard']}\n{day_label(row['day'])}\n{entry_text(row)}"
             .replace("\n", "\r\n") for row in rows
         )
         files = [discord.File(io.BytesIO(plain.encode("utf-8-sig")), f"collected_{today_kst():%Y-%m-%d}.txt")]
@@ -3343,9 +3338,7 @@ class JournalDayView(discord.ui.LayoutView):
             if row["kind"] == OTHER_KIND:
                 continue
             body = re.sub(r"(?m)^(점검내용|재해유형|협력사명|조치결과(?:\(초안\))?): ", r"* **\1**: ", entry_text(row))
-            tags = ["✅ 개선 확인"] if row["improved"] else []
-            tags += [f"👤 작성 {discord.utils.escape_markdown(row['finder'])}"] if row["finder"] else []
-            tag = f"\n-# {' · '.join(tags)}" if tags else ""
+            tag = "\n-# ✅ 개선 확인" if row["improved"] else ""
             card = f"### {row['number']}. {row['title'] or row['hazard']}{tag}\n{body}"
             if size + len(card) > 3300 or len(children) > 18:
                 hidden += 1
