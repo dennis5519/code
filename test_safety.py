@@ -1232,7 +1232,7 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertEqual(len((await self.assistant.open_scan(message(several.encode()))).items), 3)
         long = (SCAN_FORM + "\n" + "P4L 글자\n" * 3000).encode("cp949")
         self.assertEqual(len((await self.assistant.open_scan(message(long))).items), 1)
-        self.assertTrue(await self.assistant.open_scan(message(b"P4L\n" * 99_999)))
+        self.assertTrue(await self.assistant.open_scan(message(b"memo\n" * 99_999)))
         for bad in (message(b"memo\n" * 100_001), message(long, 10_000_001), message(long, extra=[make_attachment("a.png")])):
             with self.assertRaises(SafetyError):
                 await self.assistant.open_scan(bad)
@@ -1322,10 +1322,13 @@ class ScanTests(FakeApi, ProgressBase):
         found = safety.read_answer(scan.parts[0], f"{scan.parts[0][0].number}|덮개 없음", "P4L")
         self.assertEqual([item.here for item in found], [False])
 
-        self.assertEqual(self.assistant.site(1, "이거 정리해줘"), "P4L")
-        self.assertEqual(self.assistant.site(1, "p5"), "P5")
-        self.assertEqual((self.assistant.site(1, ""), self.assistant.site(2, "")), ("P5", "P4L"))
-        self.assertEqual(self.assistant.site(1, "전체"), "")
+        for caption, first in (("", "P3"), ("이거 정리해줘", "P3"), ("p4l", "P4L")):
+            text = "\n\n".join([SCAN_FORM.replace("P4L", "P3").replace("1218", "1220"), SCAN_FORM, SCAN_FORM.replace("7F", "8F")])
+            message = make_message(caption, [make_attachment("m.txt", size=9, data=text.encode())])
+            with patch("safety.today_kst", return_value=self.at(21)):
+                scan = await self.assistant.open_scan(message)
+            self.assertEqual(len(scan.items), 3)
+            self.assertIn(first, scan.items[0].text)
 
     async def test_sending_a_file_does_everything(self):
         memos = "\n\n".join(f"P4L {floor}F {thing} 없음" for floor in range(1, 6) for thing in ("소화기", "개구부덮개", "안전난간대"))

@@ -64,9 +64,7 @@ SCAN_PAGE = 10
 JUDGE_ITEMS = 40
 SCAN_FORMS = 3  # 짧은 파일이라도 양식이 이만큼 있으면 스캔으로 넘긴다.
 SCAN_PDF_ITEMS = 300  # 더 많으면 PDF가 너무 길고 만드는 데 오래 걸린다.
-DEFAULT_SITE = "P4L"
 SITE_RE = re.compile(r"[A-Za-z]\d[A-Za-z0-9]{0,4}")
-ALL_SITES = "전체"
 MAX_CHUNK = 1900
 DAILY_LIMIT = max(1, int(os.getenv("SAFETY_DAILY_LIMIT", "60")))
 
@@ -1678,22 +1676,13 @@ class SafetyAssistant:
         lines = text.count("\n") + 1
         if lines > MAX_SCAN_LINES:
             raise SafetyError(f"{lines:,}줄입니다. {MAX_SCAN_LINES:,}줄 이하로 나눠서 보내 주세요.")
-        site = self.site(message.author.id, message.content.strip())
+        # 현장은 가리지 않는다. 파일과 함께 `P3`처럼 적었을 때만 그 현장을 먼저 뽑는다.
+        caption = message.content.strip()
+        site = caption.upper() if SITE_RE.fullmatch(caption) else ""
         scan = await asyncio.to_thread(scan_text, text, today_kst().date(), PRACTICE_MARK, site)
         if not scan.items and not scan.parts:
             raise SafetyError("파일에 읽을 글이 없습니다.")
         return scan
-
-    def site(self, user_id: int, caption: str) -> str:
-        """The site picked first in long files. One written with the file is remembered; "" means no preference."""
-        if caption == ALL_SITES or SITE_RE.fullmatch(caption):
-            with self.connection:
-                self.connection.execute(
-                    "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (f"safety_site:{user_id}", caption.upper()),
-                )
-        saved = self.setting(f"safety_site:{user_id}") or DEFAULT_SITE
-        return "" if saved == ALL_SITES else saved
 
     async def choose_found(self, items: list[Found], progress) -> tuple[list[Found], str]:
         """Let the AI go through every candidate. The user's site comes first, then different kinds of findings."""
