@@ -1554,6 +1554,14 @@ class ShuffleBot(commands.Bot):
         for user_id in ADMIN_IDS - self.backup_checked:
             await self.sync_backup(user_id, save=False)
 
+    async def restore_everyone(self) -> bool:
+        """Members share what was collected, so read every member's file before a scan. False if one could not be read."""
+        await self.restore_members()
+        users = ADMIN_IDS | SAFETY_USER_IDS | set(self.safety.members())
+        for user_id in users - self.backup_checked - self.backup_unreachable:
+            await self.sync_backup(user_id, save=False)
+        return not users - self.backup_checked - self.backup_unreachable
+
     async def sync_backup(self, user_id: int, channel=None, save: bool = True) -> None:
         """Restore a lost journal from the user's DM once, then keep the file there up to date.
 
@@ -1704,12 +1712,18 @@ class ShuffleBot(commands.Bot):
             return
         try:
             async with message.channel.typing():
+                files = any(item.filename.lower().endswith(".txt") for item in message.attachments)
+                complete = await self.restore_everyone() if files else True
                 scan = await self.safety.open_scan(message)
                 chunks = [] if scan else await self.safety.answer(message)
             if scan:
                 view = ScanView(self, message.author.id, scan)
                 view.message = await message.channel.send(view=view)
                 await view.run(message.channel)
+                if not complete:
+                    await message.channel.send(
+                        "⚠️ 다른 대원의 취합 기억을 다 불러오지 못했습니다. 다른 대원 것과 겹치는지 확인해 주세요."
+                    )
                 return
         except SafetyError as error:
             await message.reply(f"⚠️ {error}", mention_author=False)

@@ -66,7 +66,8 @@ class Found:
     author: str = ""
     by_ai: bool = False
     done: bool = False
-    known: bool = False  # 예전에 이미 취합한 것
+    known: bool = False  # 본인이나 다른 대원이 이미 취합한 것
+    claimed: bool = False  # 지금 만드는 중이라 다른 대원이 못 쓰게 잡아 둔 것
     here: bool = True  # 사용자의 현장 것인지. 아니면 모자랄 때만 쓴다.
     approved: bool = False  # AI가 일지로 만들 만하다고 본 것
     rejected: str = ""  # AI가 일지로 만들지 않기로 한 이유

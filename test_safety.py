@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import re
@@ -1433,7 +1434,7 @@ class ScanTests(FakeApi, ProgressBase):
         # 날짜와 번호가 달라도 같은 내용이면 빼고, 안 했던 것만 뽑는다.
         view, second = await send(forms(range(30), day=19, number=99))
         self.assertEqual(second, set(range(30)) - first)
-        self.assertIn("전에 취합한 **15건**은 제외", view.notice)
+        self.assertIn("이미 취합한 **15건**은 제외", view.notice)
         self.assertEqual(len(self.assistant.all_entries(1)), 30)
         view, third = await send(forms(range(30)))
         self.assertEqual(third, set())
@@ -1453,7 +1454,8 @@ class ScanTests(FakeApi, ProgressBase):
                 self.assistant.import_user(9, {**data, "collected": ["x"]})
 
         # 기억이 없어도 업무일지에 같은 문구가 있으면 다시 넣지 않는다.
-        self.assistant.forget_collected(1)
+        for user in (1, 7, 8):
+            self.assistant.forget_collected(user)
         _, again = await send(forms(range(30)))
         self.assertEqual((again, len(self.assistant.all_entries(1))), (set(), 30))
         self.assertEqual(len(self.assistant.collected(1)), 30)
@@ -1466,6 +1468,53 @@ class ScanTests(FakeApi, ProgressBase):
         with patch("safety.MAX_COLLECTED", 3):
             self.assistant.remember_collected(1, list("abcde"))
         self.assertEqual(self.assistant.collected(1), list("cde"))
+
+    async def test_members_never_get_the_same_finding(self):
+        text = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(40))
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 41)))
+        self.client = SimpleNamespace(safety=self.assistant, can_use_safety=lambda user_id: True)
+
+        async def ask(messages, now, key):
+            await asyncio.sleep(0)
+            return ENTRY.replace("7F", safety_scan.form_field(messages[0]["content"][0]["text"], "위치"))
+
+        async def send(user_id):
+            scan = await self.assistant.open_scan(
+                make_message("", [make_attachment("m.txt", size=9, data=text.encode())], user_id=user_id)
+            )
+            view = safety.ScanView(self.client, user_id, scan)
+            await view.run(SimpleNamespace(send=AsyncMock()))
+            return view
+
+        self.assistant.ask = ask
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch("safety.render_pdf", AsyncMock(return_value=b"%PDF")):
+            await asyncio.gather(send(1), send(2))  # 두 사람이 동시에
+            view = await send(3)  # 나중에 또 한 사람이
+            made = {user: {row["inspection"] for row in self.assistant.all_entries(user)} for user in (1, 2, 3)}
+            self.assertEqual([len(made[user]) for user in (1, 2, 3)], [15, 15, 10])
+            self.assertEqual(len(made[1] | made[2] | made[3]), 40)
+            self.assertIn("**30건**은 제외", view.notice)
+            self.assertEqual(self.assistant.claims, set())
+
+            # 내 기억을 지워도 다른 대원 것은 계속 빠지고, 다른 대원의 일지와 같은 것도 빠진다.
+            view = await send(3)
+            interaction = make_interaction(self.assistant)
+            await view.ask_forget(interaction)
+            await interaction.response.send_message.await_args.kwargs["view"].action(interaction)
+            self.assertEqual(sum(item.known for item in view.scan.items), 30)
+            for user in (1, 2, 3):
+                self.assistant.forget_collected(user)
+            await send(4)
+            self.assertEqual(self.assistant.all_entries(4), [])
+
+    async def test_a_failed_finding_can_be_taken_by_someone_else(self):
+        view = self.view(self.scan(SCAN_FORM))
+        self.assistant.ask = AsyncMock(side_effect=SafetyError("몰렸습니다"))
+        self.assistant.call = AsyncMock(return_value="1|O")
+        with patch("safety.today_kst", return_value=self.at(21)):
+            await view.run(SimpleNamespace(send=AsyncMock()))
+            self.assertEqual((self.assistant.claims, self.assistant.everyone_collected()), (set(), set()))
 
     async def test_unsent_results_are_not_remembered(self):
         view = self.view(self.scan(SCAN_FORM))
@@ -1760,6 +1809,24 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             from_bot.author.bot = True
             await on_message(from_bot)
         self.assertEqual([call.args[0].author.id for call in handle.await_args_list], [1, 2, 3])
+
+    async def test_every_member_is_restored_before_a_scan(self):
+        client = ShuffleBot()
+        client.safety = SimpleNamespace(members=lambda: {5: "가", 6: "나"})
+        client.backup_unreachable.add(6)
+
+        async def sync(user_id, channel=None, save=True):
+            self.assertFalse(save)
+            if user_id == 5 and client.ready_now:
+                client.backup_checked.add(5)
+
+        client.sync_backup = AsyncMock(side_effect=sync)
+        with patch("bot.ADMIN_IDS", set()), patch("bot.SAFETY_USER_IDS", set()):
+            client.ready_now = False
+            self.assertFalse(await client.restore_everyone())
+            client.ready_now = True
+            self.assertTrue(await client.restore_everyone())
+        self.assertEqual({call.args[0] for call in client.sync_backup.await_args_list}, {5})
 
     async def test_long_file_opens_the_scan_screen(self):
         client = ShuffleBot()
