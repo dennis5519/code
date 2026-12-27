@@ -1405,6 +1405,76 @@ class ScanTests(FakeApi, ProgressBase):
         rows = self.assistant.all_entries(1)
         self.assertEqual((len(rows), sum("P4L" in row["inspection"] for row in rows)), (15, 3))
 
+    async def test_collected_findings_are_remembered(self):
+        def forms(floors, day=18, number=12):
+            return "\n\n".join(
+                SCAN_FORM.replace("7F", f"{floor}F").replace("1218-안전 12", f"12{day}-안전 {number}") for floor in floors
+            )
+
+        async def ask(messages, now, key):
+            return ENTRY.replace("7F", safety_scan.form_field(messages[0]["content"][0]["text"], "위치"))
+
+        self.assistant.ask = ask
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 41)))
+
+        async def send(text, assistant=self.assistant):
+            data = text.encode()
+            channel = SimpleNamespace(send=AsyncMock())
+            with patch("safety.today_kst", return_value=self.at(21)), \
+                    patch("safety.render_pdf", AsyncMock(return_value=b"%PDF")):
+                scan = await assistant.open_scan(make_message("", [make_attachment("m.txt", size=9, data=data)]))
+                view = self.view(scan)
+                await view.run(channel)
+            text = "".join(call.args[0] for call in channel.send.await_args_list)
+            return view, {int(floor) for floor in re.findall(r"점검내용.*?P4L (\d+)F", text)}
+
+        _, first = await send(forms(range(20)))
+        self.assertEqual(len(first), 15)
+        # 날짜와 번호가 달라도 같은 내용이면 빼고, 안 했던 것만 뽑는다.
+        view, second = await send(forms(range(30), day=19, number=99))
+        self.assertEqual(second, set(range(30)) - first)
+        self.assertIn("전에 취합한 **15건**은 제외", view.notice)
+        self.assertEqual(len(self.assistant.all_entries(1)), 30)
+        view, third = await send(forms(range(30)))
+        self.assertEqual(third, set())
+        self.assertIn("새로 취합할 것이 없습니다", view.notice)
+        self.assertTrue(view.to_components())
+
+        # DB가 지워져도 보관 파일로 기억을 되살리고, 옛 보관 파일도 읽는다.
+        with patch("safety.today_kst", return_value=self.at(21)):
+            data = self.assistant.export_user(1)
+            self.assertEqual(len(data["collected"]), 30)
+            self.assertNotIn("보관함 스토퍼 미체결", str(data["collected"]))
+            self.assistant.import_user(7, data)
+            self.assertEqual(self.assistant.collected(7), data["collected"])
+            del data["collected"]
+            self.assistant.import_user(8, data)
+            with self.assertRaises(ValueError):
+                self.assistant.import_user(9, {**data, "collected": ["x"]})
+
+        # 기억이 없어도 업무일지에 같은 문구가 있으면 다시 넣지 않는다.
+        self.assistant.forget_collected(1)
+        _, again = await send(forms(range(30)))
+        self.assertEqual((again, len(self.assistant.all_entries(1))), (set(), 30))
+        self.assertEqual(len(self.assistant.collected(1)), 30)
+
+        interaction = make_interaction(self.assistant)
+        await view.ask_forget(interaction)
+        await interaction.response.send_message.await_args.kwargs["view"].action(interaction)
+        self.assertEqual(self.assistant.collected(1), [])
+        self.assertFalse(any(item.known or item.done for item in view.scan.items))
+        with patch("safety.MAX_COLLECTED", 3):
+            self.assistant.remember_collected(1, list("abcde"))
+        self.assertEqual(self.assistant.collected(1), list("cde"))
+
+    async def test_unsent_results_are_not_remembered(self):
+        view = self.view(self.scan(SCAN_FORM))
+        self.assistant.ask = AsyncMock(return_value=ENTRY)
+        self.assistant.call = AsyncMock(return_value="1|O")
+        with patch("safety.today_kst", return_value=self.at(21)), self.assertLogs("safety", "ERROR"):
+            await view.run(SimpleNamespace(send=AsyncMock(side_effect=RuntimeError)))
+        self.assertEqual(self.assistant.collected(1), [])
+
     async def test_topping_up_when_some_cannot_be_written(self):
         text = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(1, 31))
         scan, count = self.scan(text), 0
@@ -1422,7 +1492,7 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertEqual((len(rows), saved, error, count), (15, 15, "", 19))
 
     async def test_ai_picks_and_collects_from_everyone(self):
-        mine = [SCAN_FORM.replace("1218", f"12{day}").replace("7F", f"{floor}F")
+        mine = [SCAN_FORM.replace("1218", f"12{day}").replace("7F", f"{day * 2 + floor - 28}F")
                 for day in range(14, 19) for floor in (1, 2)]
         others = [form.replace("홍길동", "이영희").replace("보관함", "대차") for form in mine]
         excluded = [SCAN_FORM.replace("보관함 스토퍼", "그라인더 덮개"), SCAN_FORM.replace("보관함 스토퍼", "이상한 것")]

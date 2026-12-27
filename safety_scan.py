@@ -2,6 +2,7 @@
 
 AI는 줄 번호만 돌려주고 내용은 항상 원본에서 가져오므로, 없는 부적합이 생기지 않는다.
 """
+import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -65,6 +66,7 @@ class Found:
     author: str = ""
     by_ai: bool = False
     done: bool = False
+    known: bool = False  # 예전에 이미 취합한 것
     here: bool = True  # 사용자의 현장 것인지. 아니면 모자랄 때만 쓴다.
     approved: bool = False  # AI가 일지로 만들 만하다고 본 것
     rejected: str = ""  # AI가 일지로 만들지 않기로 한 이유
@@ -228,6 +230,15 @@ def read_answer(part: list[Row], answer: str, site: str = "") -> list[Found]:
                 here=not site or bool(site_pattern(site).search(text)),
             ))
     return found
+
+
+def found_key(item: Found) -> str:
+    """The same finding gives the same key in any file, whatever its day, number, author or spacing."""
+    text = item.text
+    if not item.by_ai:
+        problem = re.search(r"(?ms)^\W*8[ \t]*\.[^\n]*\n(.*?)(?=^\W*\d+[ \t]*\.|\Z)", text)
+        text = "|".join((form_field(text, "위치"), item.contractor, problem[1] if problem else item.title))
+    return hashlib.sha256(re.sub(r"[\W_]", "", text).lower().encode()).hexdigest()[:16]
 
 
 def judge_prompt(items: list[Found]) -> str:

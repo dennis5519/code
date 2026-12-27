@@ -20,7 +20,7 @@ import discord
 
 from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
 from safety_scan import (
-    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, SCAN_PROMPT, Found, Scan, decode, judge_prompt, part_prompt,
+    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, SCAN_PROMPT, Found, found_key, Scan, decode, judge_prompt, part_prompt,
     read_answer, read_judgement, scan_text,
 )
 
@@ -62,6 +62,7 @@ SCAN_AT_ONCE = 3
 SCAN_PICKS = 10
 SCAN_PAGE = 10
 JUDGE_ITEMS = 40
+MAX_COLLECTED = 5000  # 한 사람이 기억하는 취합 기록 수
 SCAN_FORMS = 3  # 짧은 파일이라도 양식이 이만큼 있으면 스캔으로 넘긴다.
 SCAN_PDF_ITEMS = 300  # 더 많으면 PDF가 너무 길고 만드는 데 오래 걸린다.
 SITE_RE = re.compile(r"[A-Za-z]\d[A-Za-z0-9]{0,4}")
@@ -897,6 +898,12 @@ class SafetyAssistant:
                 user_id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS safety_collected (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                UNIQUE (user_id, key)
+            );
             CREATE TABLE IF NOT EXISTS safety_cost (
                 month TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -1014,6 +1021,7 @@ class SafetyAssistant:
                 "SELECT enabled, last_morning, last_afternoon, last_backup FROM safety_alerts WHERE user_id = ?"
             ),
             "model": self.model_key(),
+            "collected": self.collected(user_id),
             **({"place": {"day": today_kst().strftime("%Y-%m-%d"), **place}} if any(place.values()) else {}),
             **({"members": [[member, name] for member, name in self.members().items()]} if admin else {}),
         }
@@ -1064,6 +1072,10 @@ class SafetyAssistant:
         place = data.get("place") or {}
         location, contractor = one_line(place.get("location", ""), 60), one_line(place.get("contractor", ""), 80)
 
+        collected = data.get("collected", [])
+        if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{16}", key) for key in collected):
+            raise ValueError("collected")
+
         saved = {row["day"] for row in self.connection.execute(
             "SELECT DISTINCT day FROM safety_entries WHERE user_id = ?", (user_id,)
         )}
@@ -1083,6 +1095,7 @@ class SafetyAssistant:
                 "INSERT OR IGNORE INTO safety_alerts(user_id, enabled, last_morning, last_afternoon, last_backup) "
                 "VALUES(?, ?, ?, ?, ?)", alerts,
             )
+        self.remember_collected(user_id, collected)
         if place.get("day") == today and not any(self.place(user_id).values()):
             self.set_place(user_id, location, contractor)
         if own_file and data.get("model") in AI_MODELS and self.setting("safety_model") is None:
@@ -1098,7 +1111,8 @@ class SafetyAssistant:
     def backup_users(self) -> set[int]:
         return {row["user_id"] for row in self.connection.execute(
             "SELECT user_id FROM safety_alerts UNION SELECT user_id FROM safety_entries "
-            "UNION SELECT user_id FROM safety_contacts UNION SELECT user_id FROM safety_members"
+            "UNION SELECT user_id FROM safety_contacts UNION SELECT user_id FROM safety_members "
+            "UNION SELECT user_id FROM safety_collected"
         )}
 
     async def restore_backup(self, channel, bot_id: int, user_id: int, admin: bool = False) -> tuple[int, int] | None:
@@ -1682,6 +1696,7 @@ class SafetyAssistant:
         scan = await asyncio.to_thread(scan_text, text, today_kst().date(), PRACTICE_MARK, site)
         if not scan.items and not scan.parts:
             raise SafetyError("파일에 읽을 글이 없습니다.")
+        self.mark_known(message.author.id, scan)
         return scan
 
     async def choose_found(self, items: list[Found], progress) -> tuple[list[Found], str]:
@@ -1727,7 +1742,11 @@ class SafetyAssistant:
         """
         self.require_key()
         self.use_quota(user_id, today_kst().strftime("%Y-%m-%d"))
+        if judge:
+            # 같은 내용이 파일에 여러 번 있으면 한 번만 쓴다.
+            items = list({found_key(item): item for item in reversed(items)}.values())[::-1]
         chosen, problem = await self.choose_found(items, progress) if judge else (items, "")
+        written = [row for row in self.all_entries(user_id) if row["inspection"]] if judge else []
         goal = WEEKLY_GOAL if judge else len(chosen)
         today = today_kst().date()
         waiting, errors, working = list(chosen), [problem] if problem else [], 0
@@ -1767,14 +1786,21 @@ class SafetyAssistant:
             finder = member_name(item.author)
             # 직접 고른 것은 날짜가 없으면 오늘로 보지만, 자동으로 뽑을 때는 날짜를 짐작하지 않는다.
             known = item.day or (None if judge else today)
+            size = len(rows)
             for entry in entries:
                 row = {
                     **entry, "day": known.isoformat() if known else "", "duplicate_of": None, "text": item.text, "here": item.here,
-                    "finder": "" if finder in own else finder or "이름 없음",
+                    "key": found_key(item), "finder": "" if finder in own else finder or "이름 없음",
                     "stored": bool(known) and 0 <= (today - known).days <= JOURNAL_DAYS,
                 }
                 if judge and len(rows) >= goal:
+                    item.done = len(rows) > size  # 자리가 없어 못 넣은 것은 다음에 다시 뽑는다.
                     break
+                if any(same_finding(row, old) for old in written):
+                    # 메모로 직접 썼거나 기억하기 전에 취합한 것도 다시 넣지 않는다.
+                    self.remember_collected(user_id, [row["key"]])
+                    item.known = True
+                    continue
                 if not any(row["day"] == other["day"] and same_finding(row, other) for other in rows):
                     rows.append(row)
             await progress(f"✨ 만드는 중입니다. **{len(rows)} / {min(goal, len(chosen))}**")
@@ -1813,6 +1839,34 @@ class SafetyAssistant:
     def countable_rows(self, user_id: int, day: str) -> int:
         return sum(row["kind"] == MAIN_KIND and row["duplicate_of"] is None for row in self.day_entries(user_id, day))
 
+    def collected(self, user_id: int) -> list[str]:
+        """Keys of the findings this user already collected, oldest first. The text itself is not kept."""
+        return [row["key"] for row in self.connection.execute(
+            "SELECT key FROM safety_collected WHERE user_id = ? ORDER BY id", (user_id,)
+        )]
+
+    def remember_collected(self, user_id: int, keys) -> None:
+        with self.connection:
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO safety_collected(user_id, key) VALUES(?, ?)", [(user_id, key) for key in keys]
+            )
+            self.connection.execute(
+                "DELETE FROM safety_collected WHERE user_id = ? AND id NOT IN "
+                "(SELECT id FROM safety_collected WHERE user_id = ? ORDER BY id DESC LIMIT ?)",
+                (user_id, user_id, MAX_COLLECTED),
+            )
+
+    def forget_collected(self, user_id: int) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM safety_collected WHERE user_id = ?", (user_id,))
+
+    def mark_known(self, user_id: int, scan: Scan) -> None:
+        """Leave out what was collected before, from this file or an earlier one."""
+        known = set(self.collected(user_id))
+        for item in scan.items:
+            if not item.done and found_key(item) in known:
+                item.done = item.known = True
+
     async def scan_rest(self, user_id: int, scan: Scan, progress) -> str:
         """Let the cheapest model read the parts code could not. Parts that fail stay for another try."""
         self.require_key()
@@ -1843,6 +1897,7 @@ class SafetyAssistant:
         finally:
             waiting.clear()
             scan.sort()
+            self.mark_known(user_id, scan)
         return errors[-1] if errors else ""
 
     async def answer(self, message: discord.Message) -> list[str]:
@@ -2293,6 +2348,7 @@ class ScanFilterModal(discord.ui.Modal):
 
 
 SCAN_BUTTONS = {
+    "forget": ("취합 기억 지우기", "♻️"),
     "prev": ("이전", "◀️"), "next": ("다음", "▶️"), "filter": ("골라 보기", "🔎"),
     "file": ("전체 결과 파일", "📄"), "batch": (f"다른 {WEEKLY_GOAL}건 더 뽑기", "✨"), "ai": ("나머지 글도 AI로 찾기", "🤖"),
 }
@@ -2392,6 +2448,8 @@ class ScanView(discord.ui.LayoutView):
             state = "✅ " if item.done else ""
             if item.rejected:
                 state, detail = "🚫 ", f"제외: {item.rejected}"
+            elif item.known:
+                detail = f"전에 취합함 · {detail}".rstrip(" ·")
             lines.append(f"{state}**{self.when(item)}**　{title}\n-# {discord.utils.escape_markdown(detail) or 'AI가 찾은 글'}")
             if not item.done:
                 options.append(discord.SelectOption(
@@ -2419,6 +2477,8 @@ class ScanView(discord.ui.LayoutView):
             ScanButton("filter", self.open_filter, busy or not scan.items),
             ScanButton("file", self.send_file, busy or not scan.items),
         )]
+        if any(item.known for item in scan.items) and not busy:
+            children.append(row(ScanButton("forget", self.ask_forget)))
         if scan.parts and not busy:
             dollars = scan.dollars(AI_MODELS[SCAN_MODEL].prices)
             price = "$0.01 미만" if dollars < 0.01 else f"약 ${dollars:.2f}"
@@ -2490,6 +2550,26 @@ class ScanView(discord.ui.LayoutView):
             if problem:
                 self.notice += f"\n{problem}"
                 await self.show()
+        elif self.scan.items and not problem:
+            known = sum(item.known for item in self.scan.items)
+            self.notice = (
+                f"♻️ 새로 취합할 것이 없습니다. {known:,}건은 전에 취합했습니다." if known
+                else "일지로 만들 만한 것을 찾지 못했습니다."
+            )
+            await self.show()
+
+    async def ask_forget(self, interaction: discord.Interaction) -> None:
+        async def forget(_) -> str:
+            self.bot.safety.forget_collected(self.user_id)
+            for item in self.scan.items:
+                if item.known:
+                    item.known = item.done = False
+            await self.show()
+            return "취합 기억을 지웠습니다. 전에 취합한 것도 다시 뽑습니다."
+
+        await interaction.response.send_message(
+            "전에 취합한 것을 모두 잊을까요? 업무일지에 저장된 내용은 지워지지 않습니다.", view=ConfirmView(forget), ephemeral=True
+        )
 
     async def start(self, interaction: discord.Interaction | None, busy: str) -> bool:
         """Lock the screen while the AI works, so a second tap does not pay twice."""
@@ -2556,22 +2636,24 @@ class ScanView(discord.ui.LayoutView):
             for row in stored:
                 days[row["day"]] = days.get(row["day"], 0) + 1
             lines = [
-                f"✨ **{len(rows)}건**을 업무일지 양식으로 만들었습니다. 건수 **+{saved}**" if rows else "일지로 만들 만한 것을 찾지 못했습니다."
+                f"✨ **{len(rows)}건**을 업무일지 양식으로 만들었습니다. 건수 **+{saved}**" if rows else "새로 일지로 만들 만한 것을 찾지 못했습니다."
             ]
             if days:
                 lines.append(" · ".join(f"{day_label(day)} {count}건" for day, count in sorted(days.items(), reverse=True)))
                 lines.append(f"📋 {self.bot.safety.status_text(self.user_id, today_kst())}")
             if judge and self.scan.site and (away := sum(not row["here"] for row in rows)):
                 lines.append(f"📍 {self.scan.site} {len(rows) - away}건 + 모자라서 다른 현장 {away}건")
+            if known := sum(item.known for item in self.scan.items):
+                lines.append(f"♻️ 전에 취합한 **{known:,}건**은 제외했습니다.")
             if judge and 0 < len(rows) < WEEKLY_GOAL:
-                lines.append(f"-# 파일에 쓸 만한 것이 {len(rows)}건뿐이라 {WEEKLY_GOAL}건을 채우지 않았습니다.")
+                lines.append(f"-# 파일에 새로 쓸 만한 것이 {len(rows)}건뿐이라 {WEEKLY_GOAL}건을 채우지 않았습니다.")
             if len(stored) < len(rows):
                 lines.append(
                     f"-# {len(rows) - len(stored)}건은 {JOURNAL_DAYS}일이 지났거나 날짜가 없어 취합본에만 있습니다."
                 )
             if saved < len(stored):
                 lines.append(f"-# {len(stored) - saved}건은 이미 있거나 기타점검이라 건수에 안 들어갑니다.")
-            if any(item.day is None and item.done for item in items):
+            if not judge and any(item.day is None and item.done for item in items):
                 lines.append("⚠ 날짜를 알 수 없는 것은 **오늘** 일지에 넣었습니다. 다른 날이면 지워 주세요.")
             if rejected := sum(bool(item.rejected) for item in items):
                 lines.append(f"🚫 {rejected}건은 뺐습니다. 이유는 목록에 있습니다.")
@@ -2580,6 +2662,8 @@ class ScanView(discord.ui.LayoutView):
             self.notice = "\n".join(lines)
             if rows:
                 await self.send_collected(interaction.channel if interaction else self.channel, rows)
+                # 받지 못한 것을 취합했다고 기억하지 않도록, 보낸 뒤에 기억한다.
+                self.bot.safety.remember_collected(self.user_id, [row["key"] for row in rows])
         except SafetyError as problem:
             self.notice = f"⚠️ {problem}"
         except Exception:
