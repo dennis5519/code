@@ -20,7 +20,7 @@ import discord
 
 from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
 from safety_scan import (
-    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, Found, Scan, decode, judge_prompt, part_prompt,
+    JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, Found, Scan, decode, judge_prompt, part_prompt,
     read_answer, read_judgement, scan_prompt, scan_text,
 )
 
@@ -62,6 +62,7 @@ SCAN_AT_ONCE = 3
 SCAN_PICKS = 10
 SCAN_PAGE = 10
 JUDGE_ITEMS = 40
+SCAN_FORMS = 3  # 짧은 파일이라도 양식이 이만큼 있으면 스캔으로 넘긴다.
 SCAN_PDF_ITEMS = 300  # 더 많으면 PDF가 너무 길고 만드는 데 오래 걸린다.
 DEFAULT_SITE = "P4L"
 SITE_RE = re.compile(r"[A-Za-z]\d[A-Za-z0-9]{0,4}")
@@ -369,6 +370,10 @@ def same_finding(first, second) -> bool:
     return SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.9
 
 
+def long_day(day: str) -> str:
+    return f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]})" if day else "날짜 없음"
+
+
 def day_label(day: str) -> str:
     value = date.fromisoformat(day)
     return f"{value.month}/{value.day}({'월화수목금토일'[value.weekday()]})"
@@ -595,7 +600,7 @@ def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
     for day in sorted(days, reverse=newest_first):
         entries = []
         for row in days[day]:
-            tags = [day_label(day)] if row["kind"] == OTHER_KIND else []
+            tags = [long_day(day)] if row["kind"] == OTHER_KIND else []
             tags += ["개선 확인"] if row["improved"] else []
             tags += ["조치 초안"] if row["draft"] else []
             fields = [
@@ -607,7 +612,7 @@ def pdf_data(rows: list, title: str, newest_first: bool = False) -> dict:
                 "number": row["number"], "title": row["title"] or row["hazard"], "tags": tags, "fields": fields,
             })
         if entries:
-            result.append({"label": f"{day} ({'월화수목금토일'[date.fromisoformat(day).weekday()]})  {len(entries)}건", "entries": entries})
+            result.append({"label": f"{long_day(day)}  {len(entries)}건", "entries": entries})
     if others:
         result.append({"label": f"{OTHER_KIND} (건수에서 제외)  {len(others)}건", "entries": others})
     return {"title": title, "summary": summary, "days": result}
@@ -1652,9 +1657,10 @@ class SafetyAssistant:
             raise SafetyError("AI 키가 아직 없습니다. 호스팅 환경설정에 `ANTHROPIC_API_KEY`를 넣고 재시작해 주세요.")
 
     async def open_scan(self, message: discord.Message) -> Scan | None:
-        """Scan a long text file. Return None when the message has none."""
+        """Scan a text file that is long or holds several forms. Return None for an ordinary memo."""
         files = [item for item in message.attachments if item.filename.lower().endswith(".txt")]
-        if not any(item.size > MAX_TEXT_FILE_BYTES for item in files):
+        long = any(item.size > MAX_TEXT_FILE_BYTES for item in files)
+        if not files or (not long and len(message.attachments) > 1):
             return None
         if len(message.attachments) > 1:
             raise SafetyError("긴 글 파일은 하나씩 보내 주세요.")
@@ -1665,6 +1671,8 @@ class SafetyAssistant:
         except discord.HTTPException as error:
             raise SafetyError("파일을 받지 못했습니다. 다시 보내 주세요.") from error
         text = decode(data)
+        if not long and (text is None or len(FORM_RE.findall(text)) < SCAN_FORMS):
+            return None
         if text is None:
             raise SafetyError("파일의 글자를 읽지 못했습니다. 메모장에서 UTF-8로 다시 저장해 주세요.")
         lines = text.count("\n") + 1
@@ -1690,16 +1698,38 @@ class SafetyAssistant:
         saved = self.setting(f"safety_site:{user_id}") or DEFAULT_SITE
         return "" if saved == ALL_SITES else saved
 
-    async def choose_found(self, items: list[Found], goal: int) -> list[Found]:
-        """Let the AI keep only what is worth a log entry, newest first, until there are enough."""
-        chosen: list[Found] = []
-        for start in range(0, len(items), JUDGE_ITEMS):
-            group = items[start:start + JUDGE_ITEMS]
-            messages = [{"role": "user", "content": judge_prompt(group)}]
-            chosen += read_judgement(group, await self.call(SCAN_MODEL, JUDGE_PROMPT, messages, "low"))
-            if len(chosen) >= goal:
-                break
-        return chosen[:goal]
+    async def choose_found(self, items: list[Found], progress) -> tuple[list[Found], str]:
+        """Let the AI go through every candidate. Different kinds of findings come first, so the pick is varied."""
+        unread = [item for item in items if not item.approved]
+        groups = [unread[start:start + JUDGE_ITEMS] for start in range(0, len(unread), JUDGE_ITEMS)]
+        total, done, errors = len(groups), 0, []
+
+        async def work() -> None:
+            nonlocal done
+            while groups:
+                group = groups.pop(0)
+                messages = [{"role": "user", "content": judge_prompt(group)}]
+                try:
+                    read_judgement(group, await self.call(SCAN_MODEL, JUDGE_PROMPT, messages, "low"))
+                except SafetyError as error:
+                    errors.append(str(error))
+                    if len(errors) >= SCAN_AT_ONCE:
+                        groups.clear()
+                    continue
+                done += 1
+                await progress(f"🤖 일지로 만들 것을 고르는 중입니다. **{done} / {total}**")
+
+        try:
+            await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
+        finally:
+            groups.clear()
+        seen, first, rest = set(), [], []
+        for item in items:
+            if item.approved and not item.rejected:
+                key = re.sub(r"[\W\d_]", "", item.title)
+                (rest if key in seen else first).append(item)
+                seen.add(key)
+        return first + rest, errors[-1] if errors else ""
 
     async def collect(
         self, user_id: int, items: list[Found], own: set[str], progress, judge: bool = True
@@ -1710,50 +1740,69 @@ class SafetyAssistant:
         """
         self.require_key()
         self.use_quota(user_id, today_kst().strftime("%Y-%m-%d"))
-        chosen = await self.choose_found(items, WEEKLY_GOAL) if judge else items
+        chosen, problem = await self.choose_found(items, progress) if judge else (items, "")
+        goal = WEEKLY_GOAL if judge else len(chosen)
         today = today_kst().date()
-        waiting, written, errors = list(chosen), {}, []
+        waiting, errors, working = list(chosen), [problem] if problem else [], 0
+        rows: list[dict] = []
+        if problem and not chosen:
+            raise SafetyError(problem)
 
         async def work() -> None:
-            while waiting:
-                item = waiting.pop(0)
-                day = item.day or today
-                when = datetime(day.year, day.month, day.day, 12, tzinfo=KST)
-                messages = [{"role": "user", "content": [{"type": "text", "text": item.text}]}]
+            nonlocal working
+            while waiting and len(rows) + working < goal:
+                working += 1
                 try:
-                    answer = review_output(await self.ask(messages, when, SCAN_MODEL))
-                except SafetyError as error:
-                    errors.append(str(error))
-                    if len(errors) >= SCAN_AT_ONCE:
-                        waiting.clear()
-                    continue
-                written[id(item)] = [
-                    entry for entry in parse_entries(answer).values()
-                    if entry and (entry["kind"] == MAIN_KIND or not judge) and not any(
-                        word.lower() in entry_text(entry).lower() for word in FORBIDDEN_WORDS
-                    )
-                ]
-                item.done = True
-                if not written[id(item)]:
-                    item.rejected = "일지 규칙에 안 맞음"
-                await progress(f"✨ 만드는 중입니다. **{len(written)} / {len(chosen)}**")
+                    await write(waiting.pop(0))
+                finally:
+                    working -= 1
+
+        async def write(item: Found) -> None:
+            day = item.day or today
+            when = datetime(day.year, day.month, day.day, 12, tzinfo=KST)
+            messages = [{"role": "user", "content": [{"type": "text", "text": item.text}]}]
+            try:
+                answer = review_output(await self.ask(messages, when, SCAN_MODEL))
+            except SafetyError as error:
+                errors.append(str(error))
+                if len(errors) >= SCAN_AT_ONCE:
+                    waiting.clear()
+                return
+            item.done = True
+            entries = [
+                entry for entry in parse_entries(answer).values()
+                if entry and (entry["kind"] == MAIN_KIND or not judge) and not any(
+                    word.lower() in entry_text(entry).lower() for word in FORBIDDEN_WORDS
+                )
+            ]
+            if not entries:
+                item.rejected = "일지 규칙에 안 맞음"
+            finder = member_name(item.author)
+            # 직접 고른 것은 날짜가 없으면 오늘로 보지만, 자동으로 뽑을 때는 날짜를 짐작하지 않는다.
+            known = item.day or (None if judge else today)
+            for entry in entries:
+                row = {
+                    **entry, "day": known.isoformat() if known else "", "duplicate_of": None, "text": item.text,
+                    "finder": "" if finder in own else finder or "이름 없음",
+                    "stored": bool(known) and 0 <= (today - known).days <= JOURNAL_DAYS,
+                }
+                if judge and len(rows) >= goal:
+                    break
+                if not any(row["day"] == other["day"] and same_finding(row, other) for other in rows):
+                    rows.append(row)
+            await progress(f"✨ 만드는 중입니다. **{len(rows)} / {min(goal, len(chosen))}**")
 
         try:
             await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
         finally:
             waiting.clear()
-        rows: list[dict] = []
+        rows.sort(key=lambda row: row["day"], reverse=True)
         saved = 0
         async with self.lock(user_id):
-            for item in chosen:
-                finder = member_name(item.author)
-                for entry in written.get(id(item), []):
-                    row = {**entry, "day": (item.day or today).isoformat(), "duplicate_of": None,
-                           "finder": "" if finder in own else finder or "이름 없음"}
-                    if any(row["day"] == other["day"] and same_finding(row, other) for other in rows):
-                        continue
-                    rows.append({**row, "number": len(rows) + 1})
-                    saved += self.save_collected(user_id, row, item.text)
+            for number, row in enumerate(rows, 1):
+                row["number"] = number
+                if row["stored"]:
+                    saved += self.save_collected(user_id, row, row["text"])
         return rows, saved, errors[-1] if errors else ""
 
     def save_collected(self, user_id: int, row: dict, question: str) -> int:
@@ -1778,14 +1827,10 @@ class SafetyAssistant:
         return sum(row["kind"] == MAIN_KIND and row["duplicate_of"] is None for row in self.day_entries(user_id, day))
 
     async def scan_rest(self, user_id: int, scan: Scan, progress) -> str:
-        """Let the cheapest model read the parts code could not. Parts that fail stay for another try.
-
-        Newer parts go first, and it stops once a week's worth is found, so a long file does not cost more than needed.
-        """
+        """Let the cheapest model read the parts code could not. Parts that fail stay for another try."""
         self.require_key()
         self.use_quota(user_id, today_kst().strftime("%Y-%m-%d"))
         waiting, total, errors = list(scan.parts), len(scan.parts), []
-        enough = sum(map(is_countable, scan.items)) + WEEKLY_GOAL
 
         async def read(part) -> None:
             messages = [{"role": "user", "content": part_prompt(part)}]
@@ -1794,8 +1839,6 @@ class SafetyAssistant:
                 scan.add(item)
             scan.parts.remove(part)
             scan.read += 1
-            if sum(map(is_countable, scan.items)) >= enough:
-                waiting.clear()
             await progress(total - len(scan.parts), total)
 
         async def work() -> None:
@@ -2208,7 +2251,7 @@ def collected_blocks(rows: list[dict]) -> list[str]:
     escape = discord.utils.escape_markdown
     return [
         f"### {row['number']}. {escape(row['title'] or row['hazard'])}\n"
-        f"-# {day_label(row['day'])}\n"
+        f"-# {long_day(row['day'])}\n"
         + "\n".join(
             f"* **{name}**: {value}" for name, value in (
                 ("점검내용", row["inspection"]), ("재해유형", row["hazard"]), ("협력사명", row["contractor"]),
@@ -2237,10 +2280,10 @@ def scan_pdf_data(items: list[Found], title: str) -> dict:
 
 
 def is_countable(item: Found) -> bool:
-    """Whether this can fill the weekly goal: a kind that counts, not made yet, on a day the journal keeps."""
+    """Whether this may become one of the picked entries: a kind that counts and not made yet, however old."""
     problem = f"{item.title}\n{item.text}" if item.by_ai else item.title
     return bool(
-        item.day and not item.done and not item.rejected and 0 <= (today_kst().date() - item.day).days <= JOURNAL_DAYS
+        not item.done and not item.rejected and (item.day is None or item.day <= today_kst().date())
         and not OTHER_WORDS_RE.search(problem) and not PROTECTIVE_GEAR_RE.search(problem)
         and not any(word.lower() in problem.lower() for word in FORBIDDEN_WORDS)
     )
@@ -2264,7 +2307,7 @@ class ScanFilterModal(discord.ui.Modal):
 
 SCAN_BUTTONS = {
     "prev": ("이전", "◀️"), "next": ("다음", "▶️"), "filter": ("골라 보기", "🔎"),
-    "file": ("전체 결과 파일", "📄"), "batch": (f"AI가 골라 {WEEKLY_GOAL}건 취합하기", "✨"), "ai": ("나머지 글도 AI로 찾기", "🤖"),
+    "file": ("전체 결과 파일", "📄"), "batch": (f"다른 {WEEKLY_GOAL}건 더 뽑기", "✨"), "ai": ("나머지 글도 AI로 찾기", "🤖"),
 }
 
 
@@ -2313,6 +2356,7 @@ class ScanView(discord.ui.LayoutView):
         super().__init__(timeout=1800)
         self.bot, self.user_id, self.scan = bot, user_id, scan
         self.message: discord.Message | None = None
+        self.channel = None
         self.page = 0
         self.busy = self.notice = ""
         self.words = ""
@@ -2331,9 +2375,6 @@ class ScanView(discord.ui.LayoutView):
 
     def when(self, item: Found) -> str:
         return f"{item.day:%m/%d}" if item.day else "날짜 없음"
-
-    def expired(self, item: Found) -> bool:
-        return bool(item.day) and not 0 <= (today_kst().date() - item.day).days <= JOURNAL_DAYS
 
     def build(self) -> None:
         self.clear_items()
@@ -2358,19 +2399,17 @@ class ScanView(discord.ui.LayoutView):
         for index, item in shown:
             title = discord.utils.escape_markdown(one_line(item.title, 40))
             detail = " · ".join(filter(None, (one_line(item.contractor, 25), one_line(item.author, 20))))
-            state = "✅ " if item.done else "🔒 " if self.expired(item) else ""
+            state = "✅ " if item.done else ""
             if item.rejected:
                 state, detail = "🚫 ", f"제외: {item.rejected}"
             lines.append(f"{state}**{self.when(item)}**　{title}\n-# {discord.utils.escape_markdown(detail) or 'AI가 찾은 글'}")
-            if not item.done and not self.expired(item):
+            if not item.done:
                 options.append(discord.SelectOption(
                     label=f"{self.when(item)} {one_line(item.title, 60)}", value=str(index),
                     description=detail or one_line(item.text, 80) or None,
                 ))
         if not shown:
             lines.append("찾은 것이 없습니다." + (" `골라 보기`를 비우면 전부 나옵니다." if self.words else ""))
-        if any(self.expired(item) for _, item in shown):
-            lines.append(f"-# 🔒 {JOURNAL_DAYS}일이 지났거나 날짜가 맞지 않아 저장할 수 없습니다.")
         children.append(text("\n".join(lines)))
         if options and not self.busy:
             children.append(row(ScanSelect(options, self.pick)))
@@ -2379,8 +2418,8 @@ class ScanView(discord.ui.LayoutView):
             children += [
                 row(ScanButton("batch", self.make_batch)),
                 text(
-                    f"-# 후보 **{ready:,}건**(다른 사람 것 포함) 중 일지로 만들 만한 것만 최근 것부터 고릅니다.\n"
-                    "-# 업무일지, 건수, PDF에 바로 들어갑니다."
+                    f"-# 후보 **{ready:,}건**(다른 사람 것 포함) 중 일지로 만들 만한 것만 전체에서 고릅니다.\n"
+                    f"-# 업무일지와 건수에 바로 들어갑니다. {JOURNAL_DAYS}일이 지났거나 날짜가 없으면 취합본에만 나옵니다."
                 ),
             ]
         busy = bool(self.busy)
@@ -2396,7 +2435,7 @@ class ScanView(discord.ui.LayoutView):
             children += [
                 line(), row(ScanButton("ai", self.read_rest)),
                 text(
-                    f"-# 양식이 아닌 글을 가장 저렴한 Haiku가 읽습니다. 요금은 최대 **{price}** 정도이고, 최근 글부터 읽다가 {WEEKLY_GOAL}건을 찾으면 멈춥니다.\n"
+                    f"-# 양식이 아닌 글을 가장 저렴한 Haiku가 읽습니다. 예상 요금은 **{price}** 정도입니다.\n"
                     "-# 대화 내용이 AI로 전송됩니다. 보낸 사람 이름과 전화번호는 뺍니다."
                 ),
             ]
@@ -2450,17 +2489,30 @@ class ScanView(discord.ui.LayoutView):
             text = f"📄 찾은 {len(found):,}건입니다.\n⚠️ {error}"
         await interaction.followup.send(text, files=files)
 
-    async def start(self, interaction: discord.Interaction, busy: str) -> bool:
+    async def run(self, channel) -> None:
+        """Do everything at once: read the whole file, pick the entries and write them."""
+        self.channel = channel
+        if self.scan.parts:
+            await self.read_rest(None)
+        problem = self.notice if self.scan.parts else ""
+        if any(map(is_countable, self.scan.items)):
+            await self.make_batch(None)
+            if problem:
+                self.notice += f"\n{problem}"
+                await self.show()
+
+    async def start(self, interaction: discord.Interaction | None, busy: str) -> bool:
         """Lock the screen while the AI works, so a second tap does not pay twice."""
         if self.busy:
             await interaction.response.send_message("아직 처리 중입니다. 잠시만 기다려 주세요.", ephemeral=True)
             return False
         self.busy, self.notice = busy, ""
-        await interaction.response.defer()
+        if interaction:
+            await interaction.response.defer()
         await self.show()
         return True
 
-    async def read_rest(self, interaction: discord.Interaction) -> None:
+    async def read_rest(self, interaction: discord.Interaction | None) -> None:
         if not await self.start(interaction, "🤖 AI가 읽는 중입니다..."):
             return
         shown = 0.0
@@ -2477,10 +2529,7 @@ class ScanView(discord.ui.LayoutView):
             if error:
                 self.notice = f"⚠️ {len(self.scan.parts)}묶음은 읽지 못했습니다. {error}\n버튼을 다시 누르면 그 부분만 읽습니다."
             else:
-                self.notice = (
-                    "✅ 충분히 찾아서 멈췄습니다. 버튼을 다시 누르면 이어서 읽습니다." if self.scan.parts
-                    else "✅ AI가 끝까지 읽었습니다. 빠뜨린 것이 있을 수 있으니 확인해 주세요."
-                )
+                self.notice = "✅ AI가 끝까지 읽었습니다. 빠뜨린 것이 있을 수 있으니 확인해 주세요."
         except SafetyError as problem:
             self.notice = f"⚠️ {problem}"
         except Exception:
@@ -2494,10 +2543,10 @@ class ScanView(discord.ui.LayoutView):
         items = [self.scan.items[int(value)] for value in interaction.data["values"]]
         await self.collect(interaction, items, judge=False)
 
-    async def make_batch(self, interaction: discord.Interaction) -> None:
+    async def make_batch(self, interaction: discord.Interaction | None) -> None:
         await self.collect(interaction, [item for _, item in self.matches() if is_countable(item)], judge=True)
 
-    async def collect(self, interaction: discord.Interaction, items: list[Found], judge: bool) -> None:
+    async def collect(self, interaction: discord.Interaction | None, items: list[Found], judge: bool) -> None:
         name = self.bot.safety.members().get(self.user_id, "")
         # 이름을 등록하지 않았으면, 한 사람만 쓴 파일일 때만 본인 것으로 본다.
         authors = {member_name(item.author) for item in self.scan.items}
@@ -2513,16 +2562,23 @@ class ScanView(discord.ui.LayoutView):
         try:
             rows, saved, error = await self.bot.safety.collect(self.user_id, items, own, progress, judge)
             days: dict[str, int] = {}
-            for row in rows:
+            stored = [row for row in rows if row["stored"]]
+            for row in stored:
                 days[row["day"]] = days.get(row["day"], 0) + 1
             lines = [
-                f"✨ **{len(rows)}건**을 취합했습니다. 건수 **+{saved}**" if rows else "일지로 만들 만한 것을 찾지 못했습니다."
+                f"✨ **{len(rows)}건**을 업무일지 양식으로 만들었습니다. 건수 **+{saved}**" if rows else "일지로 만들 만한 것을 찾지 못했습니다."
             ]
             if days:
                 lines.append(" · ".join(f"{day_label(day)} {count}건" for day, count in sorted(days.items(), reverse=True)))
                 lines.append(f"📋 {self.bot.safety.status_text(self.user_id, today_kst())}")
-            if saved < len(rows):
-                lines.append(f"-# {len(rows) - saved}건은 이미 있거나 기타점검이라 건수에 안 들어갑니다.")
+            if judge and 0 < len(rows) < WEEKLY_GOAL:
+                lines.append(f"-# 파일에 쓸 만한 것이 {len(rows)}건뿐이라 {WEEKLY_GOAL}건을 채우지 않았습니다.")
+            if len(stored) < len(rows):
+                lines.append(
+                    f"-# {len(rows) - len(stored)}건은 {JOURNAL_DAYS}일이 지났거나 날짜가 없어 취합본에만 있습니다."
+                )
+            if saved < len(stored):
+                lines.append(f"-# {len(stored) - saved}건은 이미 있거나 기타점검이라 건수에 안 들어갑니다.")
             if any(item.day is None and item.done for item in items):
                 lines.append("⚠ 날짜를 알 수 없는 것은 **오늘** 일지에 넣었습니다. 다른 날이면 지워 주세요.")
             if rejected := sum(bool(item.rejected) for item in items):
@@ -2531,7 +2587,7 @@ class ScanView(discord.ui.LayoutView):
                 lines.append(f"⚠️ 일부는 만들지 못했습니다. {error}")
             self.notice = "\n".join(lines)
             if rows:
-                await self.send_collected(interaction.channel, rows)
+                await self.send_collected(interaction.channel if interaction else self.channel, rows)
         except SafetyError as problem:
             self.notice = f"⚠️ {problem}"
         except Exception:
@@ -2555,7 +2611,7 @@ class ScanView(discord.ui.LayoutView):
         for chunk in chunks:
             await channel.send(chunk[:2000], suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none())
         plain = "\r\n\r\n".join(
-            f"{row['number']}. {row['title'] or row['hazard']}\n{day_label(row['day'])}\n{entry_text(row)}"
+            f"{row['number']}. {row['title'] or row['hazard']}\n{long_day(row['day'])}\n{entry_text(row)}"
             .replace("\n", "\r\n") for row in rows
         )
         files = [discord.File(io.BytesIO(plain.encode("utf-8-sig")), f"collected_{today_kst():%Y-%m-%d}.txt")]
@@ -2565,7 +2621,7 @@ class ScanView(discord.ui.LayoutView):
         except SafetyError as error:
             log.warning("취합본 PDF 실패: %s", error)
         await channel.send(
-            "📄 이번에 취합한 것입니다. 업무일지와 업무일지 PDF에도 들어갔습니다.\n"
+            "📄 취합본 파일입니다.\n"
             "⚠ AI가 정리한 문구입니다. 위치, 업체, 조치를 확인하고 써 주세요.",
             files=files, view=SafetyReplyView(self.bot, copy=False, reset=False, alerts=False, journal=True),
         )
@@ -3469,7 +3525,7 @@ class SafetyGuideView(discord.ui.LayoutView):
             text(
                 "### 🔍 버튼으로 찾고 쓰기\n작업을 고르면 **볼 것 5개**가 나오고, 본 것을 고르면 **일지와 카톡 양식**이 됩니다.\n"
                 "`찾기`　이 화면 열기\n`오늘 작업: 덕트, 용접`　오늘 작업에 맞춰 보기\n"
-                "`긴 메모장 파일(.txt)`　10만 줄까지 P4L 부적합만 골라내기"
+                "`긴 메모장 파일(.txt)`　보내기만 하면 P4L 15건을 일지로 만들기"
             ),
             discord.ui.ActionRow(JournalMenuButton("find")),
             line(),

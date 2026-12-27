@@ -42,7 +42,7 @@ JUDGE_PROMPT = """건설현장 부적합 목록에서 안전점검일지로 만�
 
 O 조건(모두 만족): 현장에서 실제로 본 위반이다. 무엇이 잘못됐는지 분명하다. 위치가 적혀 있다. 사고로 이어질 위험이 있다.
 X 조건(하나라도): 공도구, 비계, 보호구, 정리정돈, 청소, 서류, 교육, 근태에 관한 것. 위치나 위반내용이 없거나 뜻이 모호한 것.
-단순 공지, 질문, 계획. 앞에 고른 것과 같은 건.
+단순 공지, 질문, 계획.
 애매하면 X로 한다. 적혀 있지 않은 것을 짐작해서 O로 하지 않는다.
 
 모든 번호를 한 줄에 하나씩 `번호|O` 또는 `번호|X|10자 이내 이유`로만 답한다."""
@@ -66,6 +66,7 @@ class Found:
     author: str = ""
     by_ai: bool = False
     done: bool = False
+    approved: bool = False  # AI가 일지로 만들 만하다고 본 것
     rejected: str = ""  # AI가 일지로 만들지 않기로 한 이유
 
 
@@ -263,5 +264,6 @@ def read_judgement(items: list[Found], answer: str) -> list[Found]:
         if match[2].upper() == "X":
             item.rejected = (match[3] or "").strip()[:30] or "일지에 맞지 않음"
         elif item not in chosen:
+            item.approved = True
             chosen.append(item)
     return [item for item in chosen if not item.rejected]

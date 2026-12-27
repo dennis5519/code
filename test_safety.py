@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import time
 import unittest
 from contextlib import asynccontextmanager
@@ -1226,6 +1227,9 @@ class ScanTests(FakeApi, ProgressBase):
 
         self.assertIsNone(await self.assistant.open_scan(message(b"memo")))
         self.assertIsNone(await self.assistant.open_scan(make_message("메모")))
+        self.assertIsNone(await self.assistant.open_scan(message(SCAN_FORM.encode())))
+        several = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(3))
+        self.assertEqual(len((await self.assistant.open_scan(message(several.encode()))).items), 3)
         long = (SCAN_FORM + "\n" + "P4L 글자\n" * 3000).encode("cp949")
         self.assertEqual(len((await self.assistant.open_scan(message(long))).items), 1)
         self.assertTrue(await self.assistant.open_scan(message(b"P4L\n" * 99_999)))
@@ -1276,7 +1280,6 @@ class ScanTests(FakeApi, ProgressBase):
         view.words = "이영희 12/18"
         self.assertEqual([index for index, _ in view.matches()], [1])
         view.words = ""
-        self.assertTrue(view.expired(view.scan.items[-1]) or view.scan.items[-1].day < date(2026, 9, 1))
 
         self.assistant.ask = AsyncMock(return_value=REPLY)
         interaction = make_interaction(self.assistant)
@@ -1334,21 +1337,62 @@ class ScanTests(FakeApi, ProgressBase):
         with self.assertRaisesRegex(SafetyError, "P4L"):
             await self.assistant.open_scan(make_message("", [make_attachment("m.txt", size=len(data), data=data)], user_id=2))
 
-    async def test_reading_stops_when_enough_is_found(self):
-        scan = self.scan("2026-12-18\n" + "7F 덮개 없음 전달\n" * 30_000)
-        total = len(scan.parts)
+    async def test_sending_a_file_does_everything(self):
+        memos = "\n\n".join(f"P4L {floor}F {thing} 없음" for floor in range(1, 6) for thing in ("소화기", "개구부덮개", "안전난간대"))
+        old = "\n\n".join(SCAN_FORM.replace("1218", f"0{month}01").replace("보관함", f"보관함{'가나다라마'[month - 1]}")
+                           for month in range(1, 6))
+        scan = self.scan(f"{memos}\n{old}\n{SCAN_FORM}", "P4L")
+        self.assertEqual(len(scan.items), 6)
 
         async def call(key, system, messages, effort):
-            numbers = [line.split("|")[0] for line in messages[0]["content"].splitlines()[:20]]
-            return "\n".join(f"{number}|덮개 없음 {number}" for number in numbers)
+            lines = messages[0]["content"].splitlines()
+            if system == safety.JUDGE_PROMPT:
+                return "\n".join(f"{line.split('|')[0]}|O" for line in lines)
+            return "\n".join(f"{line.split('|')[0]}|{line.split()[1]}" for line in lines)
 
-        self.assistant.call = call
-        for row in (row for part in scan.parts for row in part):
-            row.text += f" {row.number}"
+        async def ask(messages, now, key):
+            text = messages[0]["content"][0]["text"]
+            return ENTRY.replace("7F 충돌", re.sub(r"\W+", " ", text)[-60:] + " 충돌")
+
+        self.assistant.call, self.assistant.ask = call, ask
+        view, channel = self.view(scan), SimpleNamespace(send=AsyncMock())
+        with patch("safety.today_kst", return_value=self.at(21)), \
+                patch("safety.render_pdf", AsyncMock(return_value=b"%PDF")) as render:
+            await view.run(channel)
+        sent = "".join(call.args[0] for call in channel.send.await_args_list)
+        self.assertEqual(sent.count("**점검내용**"), 15)
+        for expected in ("날짜 없음", "2026-01-01", "2026-12-18"):  # 옛날 것과 날짜 없는 것도 뽑는다.
+            self.assertIn(expected, sent)
+            self.assertIn(expected, str(render.await_args.args[0]))
+        self.assertIn("**15건**", view.notice)
+        self.assertIn("14건은 90일이 지났거나 날짜가 없어", view.notice)
+        # 날짜를 오늘로 바꿔 넣지 않는다.
+        self.assertEqual([row["day"] for row in self.assistant.all_entries(1)], ["2026-12-18"])
+        self.assertEqual((scan.parts, view.busy), ([], ""))
+
+    async def test_run_without_a_key_keeps_the_buttons(self):
+        view, channel = self.view(self.scan(f"{SCAN_FORM}\n\nP4L 메모 있음")), SimpleNamespace(send=AsyncMock())
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            await view.run(channel)
+        self.assertIn("AI 키", view.notice)
+        self.assertEqual((view.busy, len(view.scan.parts)), ("", 1))
+        channel.send.assert_not_awaited()
+
+    async def test_topping_up_when_some_cannot_be_written(self):
+        text = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(1, 31))
+        scan, count = self.scan(text), 0
+
+        async def ask(messages, now, key):
+            nonlocal count
+            count += 1
+            place = safety_scan.form_field(messages[0]["content"][0]["text"], "위치")
+            return "■ 1번 일지 작성 불가\n이유: 정리정돈" if count <= 4 else ENTRY.replace("7F", place)
+
+        self.assistant.ask = ask
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 31)))
         with patch("safety.today_kst", return_value=self.at(21)):
-            self.assertEqual(await self.assistant.scan_rest(1, scan, AsyncMock()), "")
-        self.assertGreaterEqual(len(scan.items), 15)
-        self.assertLess(total - len(scan.parts), total)
+            rows, saved, error = await self.assistant.collect(1, scan.items, set(), AsyncMock())
+        self.assertEqual((len(rows), saved, error, count), (15, 15, "", 19))
 
     async def test_ai_picks_and_collects_from_everyone(self):
         mine = [SCAN_FORM.replace("1218", f"12{day}").replace("7F", f"{floor}F")
@@ -1382,7 +1426,7 @@ class ScanTests(FakeApi, ProgressBase):
         self.assertNotIn("홍길동", judged[0])
         self.assertNotIn("그라인더", judged[0])
         self.assertIn("위치: P4L 1F", judged[0])
-        self.assertIn("**15건**을 취합", view.notice)
+        self.assertIn("**15건**을 업무일지", view.notice)
         sent = [call.args[0] for call in interaction.channel.send.await_args_list]
         self.assertTrue(all(len(text) <= 2000 for text in sent))
         self.assertEqual("".join(sent).count("**점검내용**"), 15)
@@ -1428,7 +1472,7 @@ class ScanTests(FakeApi, ProgressBase):
                 patch("safety.render_pdf", AsyncMock(side_effect=SafetyError("PDF"))):
             await view.make_batch(interaction)
         self.assertEqual([row["finder"] for row in self.assistant.all_entries(1)], ["홍길동"])
-        for expected in ("**1건**을 취합", "몰렸습니다"):
+        for expected in ("**1건**을 업무일지", "몰렸습니다"):
             self.assertIn(expected, view.notice)
         self.assertEqual(len(interaction.channel.send.await_args.kwargs["files"]), 1)
         self.assertEqual(sum(item.done for item in view.scan.items), 1)
@@ -1625,7 +1669,9 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         scan = safety.scan_text(SCAN_FORM, date(2026, 12, 21), safety.PRACTICE_MARK)
         client.safety = SimpleNamespace(answer=AsyncMock(), open_scan=AsyncMock(return_value=scan), members=dict)
         message = make_message("", [make_attachment("chat.txt")])
-        await client.handle_safety_dm(message)
+        with patch.object(safety.ScanView, "run", AsyncMock()) as run:
+            await client.handle_safety_dm(message)
+        run.assert_awaited_once_with(message.channel)
         view = message.channel.send.await_args.kwargs["view"]
         self.assertIsInstance(view, safety.ScanView)
         self.assertIs(view.message, message.channel.send.return_value)

@@ -1705,11 +1705,12 @@ class ShuffleBot(commands.Bot):
         try:
             async with message.channel.typing():
                 scan = await self.safety.open_scan(message)
-                if scan:
-                    view = ScanView(self, message.author.id, scan)
-                    view.message = await message.channel.send(view=view)
-                    return
-                chunks = await self.safety.answer(message)
+                chunks = [] if scan else await self.safety.answer(message)
+            if scan:
+                view = ScanView(self, message.author.id, scan)
+                view.message = await message.channel.send(view=view)
+                await view.run(message.channel)
+                return
         except SafetyError as error:
             await message.reply(f"⚠️ {error}", mention_author=False)
             return
