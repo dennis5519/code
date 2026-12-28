@@ -1473,6 +1473,31 @@ class ScanTests(FakeApi, ProgressBase):
             self.assistant.remember_collected(1, list("abcde"))
         self.assertEqual(self.assistant.collected(1), list("cde"))
 
+    async def test_oldest_findings_are_picked_first(self):
+        def form(floor, month, day):
+            return SCAN_FORM.replace("7F", f"{floor}F").replace("1218-안전 12", f"{month:02}{day:02}-안전 {floor}")
+
+        forms = [form(n, 12, n) for n in range(1, 21)]  # 1일부터 20일까지
+        forms += [form(50 + n, 8, n) for n in range(1, 4)]  # 90일이 지난 것
+        forms.append(form(3, 12, 19))  # 3일 것과 같은 내용
+
+        async def ask(messages, now, key):
+            return ENTRY.replace("7F", safety_scan.form_field(messages[0]["content"][0]["text"], "위치"))
+
+        self.assistant.ask = ask
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 41)))
+        scan = self.scan("\n\n".join(forms))
+        picked = []
+        with patch("safety.today_kst", return_value=self.at(21)):
+            for _ in range(2):
+                items = [item for item in scan.items if safety.is_countable(item)]
+                rows, _, _ = await self.assistant.collect(1, items, set(), AsyncMock())
+                self.assistant.remember_collected(1, [row["key"] for row in rows])
+                self.assistant.mark_known(scan)
+                picked.append([row["day"] for row in rows])
+        self.assertEqual(picked[0], [f"2026-12-{n:02}" for n in range(1, 16)])
+        self.assertEqual(picked[1], [f"2026-08-{n:02}" for n in range(1, 4)] + [f"2026-12-{n:02}" for n in range(16, 21)])
+
     async def test_members_never_get_the_same_finding(self):
         text = "\n\n".join(SCAN_FORM.replace("7F", f"{floor}F") for floor in range(40))
         self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 41)))

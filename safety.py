@@ -1829,7 +1829,7 @@ class SafetyAssistant:
         return scan
 
     async def choose_found(self, items: list[Found], progress) -> tuple[list[Found], str]:
-        """Let the AI go through every candidate. The user's site comes first, then different kinds of findings."""
+        """Let the AI go through every candidate. The user's site comes first, then the oldest."""
         unread = [item for item in items if not item.approved]
         groups = [unread[start:start + JUDGE_ITEMS] for start in range(0, len(unread), JUDGE_ITEMS)]
         total, done, errors = len(groups), 0, []
@@ -1853,14 +1853,8 @@ class SafetyAssistant:
             await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
         finally:
             groups.clear()
-        seen, ranked = set(), []
-        for item in items:
-            if item.approved and not item.rejected:
-                key = re.sub(r"[\W\d_]", "", item.title)
-                ranked.append((not item.here, key in seen, item))
-                seen.add(key)
-        ranked.sort(key=lambda entry: entry[:2])
-        return [item for _, _, item in ranked], errors[-1] if errors else ""
+        ranked = [item for item in items if item.approved and not item.rejected]
+        return sorted(ranked, key=lambda item: (not item.here, oldest_first(item))), errors[-1] if errors else ""
 
     async def collect(
         self, user_id: int, items: list[Found], own: set[str], progress, judge: bool = True
@@ -1872,8 +1866,11 @@ class SafetyAssistant:
         self.require_key()
         self.use_quota(user_id, today_kst().strftime("%Y-%m-%d"))
         if judge:
-            # 같은 내용이 파일에 여러 번 있으면 한 번만 쓴다.
-            items = list({found_key(item): item for item in reversed(items)}.values())[::-1]
+            # 같은 내용이 파일에 여러 번 있으면 가장 오래된 것 하나만 쓴다.
+            unique: dict[str, Found] = {}
+            for item in sorted(items, key=oldest_first):
+                unique.setdefault(found_key(item), item)
+            items = list(unique.values())
         chosen, problem = await self.choose_found(items, progress) if judge else (items, "")
         written = self.connection.execute(
             "SELECT * FROM safety_entries WHERE inspection != ''" + ("" if judge else " AND user_id != ?"),
@@ -1963,7 +1960,7 @@ class SafetyAssistant:
             await asyncio.gather(*(work() for _ in range(SCAN_AT_ONCE)))
         finally:
             waiting.clear()
-        rows.sort(key=lambda row: row["day"], reverse=True)
+        rows.sort(key=lambda row: (not row["day"], row["day"]))
         saved = 0
         async with self.lock(user_id):
             for number, row in enumerate(rows, 1):
@@ -2485,6 +2482,12 @@ def scan_pdf_data(items: list[Found], title: str) -> dict:
     }
 
 
+def oldest_first(item: Found) -> tuple[bool, bool, date]:
+    """Sort key: old findings first. Those too old for the journal, and those without a day, can't be counted, so last."""
+    day = item.day or date.max
+    return item.day is None, (today_kst().date() - day).days > JOURNAL_DAYS, day
+
+
 def is_countable(item: Found) -> bool:
     """Whether this may become one of the picked entries: a kind that counts and not made yet, however old."""
     problem = f"{item.title}\n{item.text}" if item.by_ai else item.title
@@ -2803,7 +2806,7 @@ class ScanView(discord.ui.LayoutView):
                 f"✨ **{len(rows)}건**을 업무일지 양식으로 만들었습니다. 건수 **+{saved}**" if rows else "새로 일지로 만들 만한 것을 찾지 못했습니다."
             ]
             if days:
-                lines.append(" · ".join(f"{day_label(day)} {count}건" for day, count in sorted(days.items(), reverse=True)))
+                lines.append(" · ".join(f"{day_label(day)} {count}건" for day, count in sorted(days.items())))
                 lines.append(f"📋 {self.bot.safety.status_text(self.user_id, today_kst())}")
             if judge and self.scan.site and (away := sum(not row["here"] for row in rows)):
                 lines.append(f"📍 {self.scan.site} {len(rows) - away}건 + 모자라서 다른 현장 {away}건")
