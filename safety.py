@@ -82,6 +82,21 @@ FORBIDDEN_TOPICS = {
 }
 
 
+# 팀장 지시로 돌려 쓸 수 있는 항목. 상태가 아니라 "~ 시 ~로 인한 ~ 위험"으로 쓴 것만 된다.
+REWORDED_TOPICS = ("스프링쿨러", "대차 손잡이")
+# 다칠 위험이 아니라 서류나 관리에 관한 것이라 돌려 쓸 수 없는 항목
+PAPER_TOPICS = ("샵장", "체크리스트", "SOP", "실명제", "TBM", "공사관리자 직무")
+SITUATION_RE = re.compile(r"(?:^|\s)(?!다시\s|즉시\s|임시\s)\S*(?:시|중|때|도중|과정에서)\s.*위험")
+
+
+def blocked_in(title: str, inspection: str, action: str = "") -> list[str]:
+    """Forbidden topics of an entry, without the ones written as a danger during work."""
+    found = forbidden_in("\n".join((title, inspection, action)))
+    if SITUATION_RE.search(inspection):
+        found = [name for name in found if name not in REWORDED_TOPICS]
+    return found
+
+
 def forbidden_in(text: str) -> list[str]:
     text = re.sub(r"[^\S\n]", "", text)
     return [name for name, pattern in FORBIDDEN_TOPICS.items() if re.search(pattern, text, re.IGNORECASE)]
@@ -94,6 +109,7 @@ SHORT_PROMPT = """건설현장 안전점검일지 문구를 손으로 쓰는 작
 - 점검내용은 25자 안팎: 위치 + 대상 + 문제 + "확인". 예: `7F F56열 대차 스토퍼 미체결 확인`
 - 조치결과는 15자 안팎: 핵심 조치 + "지도 및 조언". 예: `스토퍼 체결 지도 및 조언`
 - 층, 열, 수량 같은 숫자와 위치는 글자 그대로 남긴다.
+- "대차 운반 시 손잡이 높이 차이로 손 끼임 위험"처럼 대차 손잡이나 스프링쿨러가 나오면 "~ 시"와 "위험"을 빼지 않는다.
 - "~로 인한", "관리자에게", "~에 대해", "위험이 있어" 같은 말은 뺀다. 문제가 무엇인지는 빼지 않는다.
 - 입력에 없는 위치, 대상, 문제, 조치를 넣지 않는다. 뜻을 바꾸지 않는다.
 - "개선 상태 확인"이 있으면 조치결과 맨 앞에 "개선 상태 확인 및"을 그대로 둔다. 없으면 쓰지 않는다.
@@ -233,7 +249,22 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 - 바꾼 표현은 모두 알린다. 모든 건 뒤, "💡 전문가 보완" 앞에 "🔧 표현 변경:" 줄을 쓰고, 다음 줄부터 한 줄에 하나씩 "- 1번: 원래 표현 → 바꾼 표현 (이유)"로 쓴다. 이유는 15자 안팎으로 쓰고 뻔하면 뺀다. 원래 표현은 사용자가 쓴 말 그대로 옮긴다. 띄어쓰기, 오타, 고정 끝맺음은 알리지 않는다. 바꾼 것이 없으면 이 칸을 쓰지 않는다.
 - 사용자의 현장은 카메라 사용이 금지되어 있다. 이미지는 카톡 양식이나 메모를 캡처한 것이다. 캡처 속 글자만 읽어 변환하고, 캡처에 현장 사진이 섞여 있어도 그 사진을 보고 위반 사실을 판단하지 않는다.
 - 캡처 속 표현도 전문 용어로 바꾸고 똑같이 "🔧 표현 변경:"으로 알린다. 흐리거나 잘린 글자는 [확인 필요]로 쓴다.
-- 사진 촬영이나 사진으로 남기는 것을 권하지 않는다."""
+- 사진 촬영이나 사진으로 남기는 것을 권하지 않는다.
+
+# 13. 금지 항목 돌려 쓰기 (팀장 지시. 4장과 다르면 이 장을 따른다)
+- 대차 손잡이, 스프링쿨러, 정리정돈, GHS(용기 표지)는 물건의 상태를 지적하지 않는다. "작업 상황 + 시 + 원인 + ~로 인한 + 다칠 위험"으로 바꿔 현장 부적합으로 쓴다.
+- 원인은 사용자가 보낸 사실 그대로다. 위치, 업체, 수량, 원인을 바꾸거나 더하지 않는다.
+- 작업자가 실제로 그렇게 했다고 쓰지 않는다. "대차 운반 시"처럼 그 물건을 쓰는 상황만 쓴다. 작업자의 행동은 사용자가 봤다고 적은 것만 쓴다.
+- "정리정돈", "GHS"라는 말은 쓰지 않는다. 원인을 구체적으로 쓴다. 무엇이 어디에 있었는지 모르면 묻는다.
+- 재해유형은 바뀐 위험에 맞춘다. 조치결과도 같은 위험과 개선방법으로 쓴다.
+- 사람이 다칠 위험으로 이어지지 않으면 억지로 만들지 말고 "일지 작성 불가"로 한다.
+- 샵장, 체크리스트, SOP, 실명제, TBM, 공사관리자 직무는 서류나 관리 내용이라 돌려 쓰지 않는다. "일지 작성 불가"로 한다.
+- 돌려 쓴 건은 확인사항에 "- 1번: 대차 손잡이 건을 위험 위주로 바꿨습니다. 본 내용과 맞는지 확인해 주세요."처럼 알린다. 카톡 양식은 사용자가 보낸 내용 그대로 쓴다.
+- 예시 (위치와 업체는 가져다 쓰지 않는다)
+  대차 손잡이 높이 다름 → 점검내용: P4L 7F F/56열 대차 운반 시 손잡이 높이 차이로 인한 손 끼임 위험 확인 / 재해유형: 끼임
+  스프링쿨러 보호 커버 없음 → 점검내용: P4L 7F F/56열 고소작업 시 스프링쿨러 헤드 노출로 인한 충돌 위험 확인 / 재해유형: 충돌
+  통로에 배관 자재 정리정돈 안 됨 → 점검내용: P4L 7F F/56열 통로 이동 시 바닥에 놓인 배관 자재로 인한 전도 위험 확인 / 재해유형: 전도
+  약품통 GHS 없음 → 점검내용: P4L 7F F/56열 화학물질 취급 시 용기 내용물 확인 불가로 인한 화학물질 누출 위험 확인 / 재해유형: 화학물질 누출"""
 
 MAIN_KIND = "현장 부적합"
 OTHER_KIND = "기타점검"
@@ -453,7 +484,7 @@ def check_short(row, inspection: str, action: str) -> tuple[str, str] | None:
         return None
     if ("개선" in action) != ("개선" in row["action"]) or PHONE_RE.search(text) or "[" in text and "[" not in source:
         return None
-    if forbidden_in(text):
+    if blocked_in("", inspection, action):
         return None
     if any(word in inspection.replace(f"미{word}", "") for word in re.findall(r"미([가-힣]{2})", row["inspection"])):
         return None  # "미체결"이 "체결"로 뒤집혔다.
@@ -637,8 +668,8 @@ def names_in(text: str) -> set[str]:
 
 def entry_warnings(number: int, entry: dict, names: set[str] = frozenset()) -> list[str]:
     text = f"{entry['title']} {entry['inspection']} {entry['action']}"
+    found = blocked_in(entry["title"], entry["inspection"], entry["action"])
     warnings = [f"{number}번 일지에 사람 이름으로 보이는 '{name}'이(가) 있습니다." for name in sorted(names) if name in text]
-    found = forbidden_in(text)
     if found:
         warnings.append(f"{number}번 일지에 금지어가 있습니다: {', '.join(found)}")
     return warnings
@@ -921,7 +952,7 @@ def drop_forbidden(text: str) -> str:
     blocks = re.split(r"(?m)^(?=■)", text)
     for at, block in enumerate(blocks):
         entry = next(iter(parse_entries(block).values()), None)
-        found = forbidden_in("\n".join((entry["title"], entry["inspection"], entry["action"]))) if entry else []
+        found = blocked_in(entry["title"], entry["inspection"], entry["action"]) if entry else []
         if not found:
             continue
         lines, in_code, told = [], False, False
@@ -953,7 +984,7 @@ def review_output(text: str) -> str:
         if field == "재해유형" and value not in HAZARD_TYPES:
             warnings.append(f"{number}번 재해유형 '{value}'은(는) 일지 목록에 없습니다.")
         if field == "점검내용" or field.startswith("조치결과"):
-            found = forbidden_in(value)
+            found = [name for name in forbidden_in(value) if name not in REWORDED_TOPICS]
             if found:
                 warnings.append(f"{number}번 {field}에 금지어가 있습니다: {', '.join(found)}")
     if warnings:
@@ -1950,7 +1981,7 @@ class SafetyAssistant:
             entries = [
                 entry for entry in parse_entries(answer).values()
                 if entry and (entry["kind"] == MAIN_KIND or not judge)
-                and not forbidden_in(f"{entry['title']}\n{entry_text(entry)}")
+                and not blocked_in(entry["title"], entry["inspection"], entry["action"])
             ]
             if not entries:
                 item.rejected = "일지 규칙에 안 맞음"
@@ -2394,7 +2425,7 @@ class EntryEditModal(discord.ui.Modal):
                 "hazard": (self.hazard.values or [self.row["hazard"]])[0], "contractor": clean(self.contractor),
                 "action": action, "draft": 0, "improved": int(bool(IMPROVED_RE.search(action))),
             }
-            if banned := forbidden_in("\n".join((entry["title"], entry["inspection"], action))):
+            if banned := blocked_in(entry["title"], entry["inspection"], action):
                 await interaction.followup.send(
                     f"⛔ 저장하지 않았습니다. {', '.join(banned)} 내용은 일지에 쓸 수 없습니다.", ephemeral=True
                 )
@@ -2523,7 +2554,7 @@ def is_countable(item: Found) -> bool:
     problem = f"{item.title}\n{item.text}" if item.by_ai else item.title
     return bool(
         not item.done and not item.rejected and (item.day is None or item.day <= today_kst().date())
-        and not OTHER_WORDS_RE.search(problem) and not forbidden_in(problem)
+        and not OTHER_WORDS_RE.search(problem) and not set(forbidden_in(problem)) & set(PAPER_TOPICS)
     )
 
 
@@ -3462,7 +3493,9 @@ class FindingModal(discord.ui.Modal):
             return
         if banned:
             await interaction.followup.send(
-                f"⚠️ **일지 작성 불가** · {', '.join(banned)} 내용은 일지에 쓸 수 없습니다.", ephemeral=private
+                f"⚠️ **일지 작성 불가** · {', '.join(banned)} 내용은 일지에 쓸 수 없습니다."
+                + ("" if set(banned) & set(PAPER_TOPICS) else "\n💡 **메모로 보내면** AI가 위험 위주로 돌려 써 드립니다."),
+                ephemeral=private,
             )
             return
         if not location or not violation:
@@ -3698,8 +3731,15 @@ class JournalDayView(discord.ui.LayoutView):
         if len(rows) > len(kept):
             pairs = ", ".join(f"{r['number']}번(={r['duplicate_of']}번)" for r in rows if r["duplicate_of"] is not None)
             footer.append(f"-# ♻️ 중복 제외: {pairs}"[:300])
-        if banned := [(row["number"], found) for row in kept if (found := forbidden_in(f"{row['title']}\n{entry_text(row)}"))]:
+        if banned := [(row["number"], found) for row in kept if (found := blocked_in(row["title"], row["inspection"], row["action"]))]:
             footer.append("⛔ **적으면 안 되는 내용** · " + ", ".join(f"{n}번({'·'.join(found)})" for n, found in banned)[:300])
+        reworded = [
+            f"{row['number']}번" for row in kept
+            if set(forbidden_in(f"{row['title']}\n{row['inspection']}")) & set(REWORDED_TOPICS)
+            and not blocked_in(row["title"], row["inspection"], row["action"])
+        ]
+        if reworded:
+            footer.append(f"-# 🔁 위험 위주로 돌려 쓴 건: {', '.join(reworded)}"[:300])
         gear = [f"{row['number']}번" for row in kept if is_gear(row)]
         if len(gear) > 1:
             footer.append(f"⚠️ 보호구가 {len(gear)}건입니다({', '.join(gear)}). 하루 1건만 됩니다.")

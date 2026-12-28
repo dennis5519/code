@@ -1982,6 +1982,33 @@ class ForbiddenTests(ProgressBase):
         self.assertIsNone(safety.get_check("chem:0"))  # GHS 항목. 옛 메뉴의 다른 번호는 그대로다.
         self.assertEqual(safety.get_check("chem:1").violation, "화학물질 용기 뚜껑 개방 방치")
 
+    async def test_reworded_topics_are_allowed_as_a_danger(self):
+        ok = "P4L 7F 대차 운반 시 대차 손잡이 높이 차이로 인한 손 끼임 위험 확인"
+        for title, inspection, blocked in (
+            ("대차 손잡이", ok, []), ("커버", "7F 고소작업 시 스프링쿨러 헤드 노출로 인한 충돌 위험 확인", []),
+            ("대차 손잡이", "7F 대차 손잡이 높이 다름 확인", ["대차 손잡이"]), ("커버", "7F 스프링쿨러 커버 미설치로 인한 충돌 위험 확인", ["스프링쿨러"]),
+            ("대차", "7F 즉시 교체 필요한 대차 손잡이로 인한 끼임 위험 확인", ["대차 손잡이"]),
+            ("실명제", "7F 자재 운반 시 실명제 미부착으로 인한 전도 위험 확인", ["실명제"]), ("TBM", "7F 작업 시 TBM 미실시로 인한 추락 위험 확인", ["TBM"]),
+            ("통로", "7F 통로 이동 시 정리정돈 불량으로 인한 전도 위험 확인", ["정리정돈"]),
+        ):
+            self.assertEqual(safety.blocked_in(title, inspection), blocked, inspection)
+        # 프롬프트의 예시도 코드 검사를 통과해야 한다.
+        examples = re.findall(r"→ 점검내용: (.*?) / 재해유형: (\S.*)", safety.SYSTEM_PROMPT.split("# 13.")[1])
+        self.assertEqual(len(examples), 4)
+        for inspection, hazard in examples:
+            self.assertEqual((safety.blocked_in("", inspection), safety.fix_inspection(inspection)), ([], inspection))
+            self.assertIn(hazard, safety.HAZARD_TYPES)
+        entry = ENTRY.replace("대차 보양", "대차 손잡이").replace("7F 충돌 위험 확인", ok).replace("재해유형: 충돌", "재해유형: 끼임")
+        self.assertEqual(review_output(entry), entry)
+        chunks = await self.send(self.at(28), entry)
+        self.assertIn("오늘 1/3건", chunks[-1])
+        shown = str(JournalDayView(SimpleNamespace(safety=self.assistant), 1, "2026-12-28").to_components())
+        self.assertIn("돌려 쓴 건: 1번", shown)
+        self.assertNotIn("적으면 안 되는 내용", shown)
+        row = self.assistant.entry(1, "2026-12-28", 1)
+        self.assertIsNone(safety.check_short(row, "P4L 7F 대차 손잡이 높이 차이 확인", "높이 조정 지도 및 조언"))
+        self.assertIsNotNone(safety.check_short(row, "P4L 7F 대차 운반 시 손잡이 높이 차이로 끼임 위험", "지도 및 조언"))
+
     async def test_journal_warns_about_saved_ones(self):
         gear = "안전모 턱끈 미체결로 인한 낙하 위험 확인"
         # 금지 목록이 생기기 전에 저장한 일지
@@ -2011,10 +2038,15 @@ class ForbiddenTests(ProgressBase):
         ))
         self.assertIn("덮개 미고정", text)
         items = safety_scan.scan_text(text, date(2026, 12, 21), "~~~").items
-        self.assertEqual([safety.is_countable(item) for item in items].count(True), 4)
+        self.assertEqual([safety.is_countable(item) for item in items].count(True), 6)  # 돌려 쓸 수 있는 항목도 후보다.
 
         async def ask(messages, now, key):
             source = messages[0]["content"][0]["text"]
+            place = safety_scan.form_field(source, "위치")
+            if "스프링쿨러" in source:  # AI가 돌려 쓰지 못하면 버린다.
+                return ENTRY.replace("7F 충돌", f"{place} 스프링쿨러 커버 미설치로 인한 충돌")
+            if "손잡이" in source:
+                return ENTRY.replace("7F 충돌", f"{place} 대차 운반 시 손잡이 없음으로 인한 충돌")
             problem = next(word for word in ("안전모 턱끈", "안전고리", "덮개") if word in source)
             return ENTRY.replace("7F 충돌", f"{safety_scan.form_field(source, '위치')} {problem} 불량으로 인한 충돌")
 
@@ -2023,7 +2055,7 @@ class ForbiddenTests(ProgressBase):
         with patch("safety.today_kst", return_value=self.at(21)), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}):
             rows, _, _ = await self.assistant.collect(1, [i for i in items if safety.is_countable(i)], set(), AsyncMock())
         self.assertEqual(sorted(row["day"] for row in rows if safety.is_gear(row)), ["2026-12-17", "2026-12-18"])
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         self.assertEqual([item.rejected for item in items].count(safety.GEAR_LIMIT), 1)
 
 
