@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import io
 import os
 import re
@@ -18,6 +19,8 @@ from aiohttp.test_utils import TestServer
 
 import safety
 import safety_scan
+import safety_sheet
+import safety_zone
 from bot import Database, ShuffleBot, bot as discord_bot, on_message
 from safety import (
     KST, ConfirmView, EntryEditModal, EntryEditSelect, FormFillModal, ImproveSelect, ImproveView, JournalButton,
@@ -1909,6 +1912,160 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         client = ShuffleBot()
         self.assertTrue(client.intents.dm_messages)
         self.assertFalse(client.intents.guild_messages)
+
+
+ROSTER = """■P4L - 사내
+가나다 194(그레이존,천장속)
+라마바 199(그레이존)
+오전 작업완료 (정상작업진행)
+한사람 222(그레이존,천장속"""
+
+
+class GrayZoneTests(ProgressBase):
+    DAY = date(2026, 12, 28)
+
+    def book(self, tabs, colors=()):
+        from openpyxl import Workbook
+        from openpyxl.styles import PatternFill
+
+        book = Workbook()
+        book.remove(book.active)
+        for name, rows in tabs.items():
+            sheet = book.create_sheet(name)
+            for row in rows:
+                sheet.append(row)
+            for place, color in colors:
+                sheet[place].fill = PatternFill("solid", fgColor=color)
+        data = io.BytesIO()
+        book.save(data)
+        return data.getvalue()
+
+    def find(self, tabs, colors=(), numbers=(222,)):
+        return safety_sheet.read_book(self.book(tabs, colors), self.DAY, list(numbers))["found"].get("222")
+
+    def test_every_common_layout(self):
+        day = datetime(2026, 12, 28)
+        before = datetime(2026, 12, 27)
+        layouts = {
+            "날짜가 가로": [["번호", "위치", before, day], [199, "가", "중지", "중지"], [222, "나", "중지", "정상"]],
+            "날짜 칸이 합쳐짐": [["번호", "12/27", None, "12/28", None, "12/29"], [None, "오전", "오후", "오전", "오후", "오전"],
+                          ["222번", "중지", "중지", "정상", "정상", "중지"]],
+            "날짜가 세로": [["날짜", 199, 222], [before, "중지", "중지"], [day, "중지", "정상"], ["12/29", "중지", "중지"]],
+            "목록": [["날짜", "번호", "상태"], ["12월 27일", 222, "중지"], ["12월 28일(월)", 222, "정상"], ["2025-12-28", 222, "중지"]],
+            "제목 아래": [["12/27 현황"], [222, "중지"], ["12/28 현황"], [199, "중지"], [222, "정상"], ["12/29 현황"], [222, "중지"]],
+        }
+        for name, rows in layouts.items():
+            lines = self.find({"현황": rows})
+            self.assertEqual(safety_zone.is_normal(lines), True, (name, lines))
+        rows = [[222, "정상"], [199, "중지"]]
+        self.assertEqual(self.find({"12.27": [[222, "중지"]], "1228": rows}), ["222 · 정상"])
+        days = [["번호", *range(1, 32)], [222, *["중지"] * 27, "정상", *["중지"] * 3]]
+        self.assertEqual(self.find({"11월": [[222, "중지"]], "12월": days}), ["정상"])
+        self.assertEqual(self.find({"현황": [["12/28", "12/29"], [2220, 1222]]}), None)
+
+    def test_colors_and_marks_are_shown_but_not_judged(self):
+        lines = self.find({"현황": [["번호", "12/27", "12/28"], [222, "", None]]}, [("C2", "FF00FF00")])
+        self.assertEqual(lines, ["(초록색 칸)"])
+        self.assertIsNone(safety_zone.is_normal(lines))
+        for text, expected in (("정상작업", True), ("비정상", False), ("작업중지", False), ("O", None), ("정상 / 보류", False)):
+            self.assertIs(safety_zone.is_normal([text]), expected, text)
+        self.assertIsNone(safety_zone.is_normal(["정상", "O"]))
+        self.assertIsNone(safety_zone.is_normal([]))
+
+    def test_questions_and_memos_are_told_apart(self):
+        for text, numbers in (
+            ("12/28 222", [222]), ("12월 28일 222번 정상작업인지 확인해줘".replace("확인해줘", "알려줘"), [222]), ("오늘 222번", [222]),
+            ("그레이존 222, 199", [222, 199]), ("그레이존 12/28일 94번", [94]),
+        ):
+            query = safety_zone.zone_query(text, self.DAY)
+            self.assertEqual((query.day, query.numbers), (self.DAY, numbers), text)
+        for text in ("222", "12/28 일지", "12/28", "오늘", "1번 삭제해줘", "오늘 10번 완료", "12/28 7F 222 대차 스토퍼 미체결",
+                     "어제 7F 대차 보양 터짐", "그레이존 222 앞 자재 방치"):
+            self.assertIsNone(safety_zone.zone_query(text, self.DAY), text)
+        self.assertEqual(safety_zone.zone_query("12/31 222", date(2027, 1, 2)).day, date(2026, 12, 31))
+
+    def test_roster_is_filled_only_where_the_sheet_says_so(self):
+        query = safety_zone.zone_query(ROSTER, self.DAY)
+        self.assertEqual(query.numbers, [194, 199, 222])
+        found = {"tabs": ["현황"], "found": {"194": ["보류"], "199": ["정상"], "222": ["정상"]}}
+        self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
+        found["found"]["194"] = ["정상"]
+        self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행")[1], 2)
+        # 이름을 등록한 사람은 자기 줄만 채운다.
+        self.assertEqual(safety_zone.fill_roster(query, found, "한사람", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
+        done = safety_zone.zone_query(ROSTER.replace("222(그레이존,천장속", "222(그레이존) 완료"), self.DAY)
+        self.assertEqual(safety_zone.fill_roster(done, found, "한사람", "정상작업진행")[1], 0)
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [194, 222, 500]), found)
+        self.assertIn("**194번**　✅", text)
+        self.assertIn("**500번**　시트에 없습니다", text)
+        many = {"tabs": ["가" * 90] * 50, "found": {str(n): ["*" * 300] * 6 for n in range(100, 130)}}
+        for numbers in ([100], range(100, 130)):
+            texts = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, list(numbers)), many)
+            self.assertLessEqual(max(map(len, texts)), 2000)
+
+    async def client(self, handler, admin=True):
+        app = web.Application()
+        app.router.add_get("/{path:.*}", handler)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        session = aiohttp.ClientSession()
+        self.addAsyncCleanup(session.close)
+        self.assistant.session = SimpleNamespace(get=lambda url, **options: session.get(server.make_url("/sheet"), **options))
+        return SimpleNamespace(safety=self.assistant, is_admin_id=lambda user_id: admin, restore_members=AsyncMock())
+
+    async def test_link_then_question_then_roster(self):
+        data = self.book({"현황": [["번호", "12/27", "12/28"], [194, "정상", "중지"], [222, "중지", "정상"]]})
+
+        async def handler(request):
+            return web.Response(body=data)
+
+        client = await self.client(handler)
+        link = "https://docs.google.com/spreadsheets/d/" + "a" * 30 + "/edit?usp=sharing"
+        with patch("safety_zone.today_kst", return_value=self.at(28)):
+            with self.assertRaisesRegex(SafetyError, "등록된 그레이존 시트가 없습니다"):
+                await safety_zone.answer_zone(client, make_message("12/28 222"))
+            client.restore_members.assert_awaited_once()
+            message = make_message(link)
+            self.assertTrue(await safety_zone.answer_zone(client, message))
+            self.assertIn("등록했습니다", message.channel.send.await_args.args[0])
+            message = make_message("12/28 222")
+            await safety_zone.answer_zone(client, message)
+            self.assertIn("**222번**　✅ **정상작업진행**", message.channel.send.await_args.args[0])
+            message = make_message(ROSTER)
+            await safety_zone.answer_zone(client, message)
+            view = message.channel.send.await_args.kwargs["view"]
+            self.assertEqual(message.channel.send.await_args.args[0], f"```\n{ROSTER}\n정상작업진행\n```")
+            interaction = make_interaction(self.assistant)
+            await view.morning.callback(interaction)
+            self.assertIn("오전 작업완료 (정상작업진행)\n```", interaction.response.edit_message.await_args.kwargs["content"])
+            self.assertFalse(await safety_zone.answer_zone(client, make_message("7F 대차 보양 터짐")))
+            client.is_admin_id = lambda user_id: False
+            with self.assertRaisesRegex(SafetyError, "관리자만"):
+                await safety_zone.answer_zone(client, make_message(link))
+
+        # 주소는 관리자의 보관 파일에만 들어가고, 거기서만 되살아난다.
+        self.assertNotIn("sheet", self.assistant.export_user(1))
+        backup = self.assistant.export_user(1, admin=True)
+        with self.assistant.connection:
+            self.assistant.connection.execute("DELETE FROM settings")
+        self.assistant.import_user(1, backup, own_file=True)
+        self.assertEqual(self.assistant.zone_sheet(), "")
+        self.assistant.import_user(1, backup, own_file=True, admin=True)
+        self.assertEqual(self.assistant.zone_sheet(), "a" * 30)
+
+    async def test_sheet_errors_are_explained(self):
+        replies = [web.Response(status=403), web.Response(status=500), web.Response(text="<html>"), web.Response(body=b"PK broken")]
+
+        async def handler(request):
+            return replies.pop(0)
+
+        client = await self.client(handler)
+        self.assistant.set_zone_sheet("a" * 30)
+        for expected in ("링크가 있는 모든 사용자", "응답 500", "로그인 화면", "읽지 못했습니다"):
+            context = self.assertLogs("safety", "ERROR") if expected == "읽지 못했습니다" else contextlib.nullcontext()
+            with context, self.assertRaisesRegex(SafetyError, expected):
+                await safety_zone.answer_zone(client, make_message("그레이존 222"))
 
 
 if __name__ == "__main__":

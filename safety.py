@@ -1024,7 +1024,7 @@ class SafetyAssistant:
             "model": self.model_key(),
             "collected": self.collected(user_id),
             **({"place": {"day": today_kst().strftime("%Y-%m-%d"), **place}} if any(place.values()) else {}),
-            **({"members": [[member, name] for member, name in self.members().items()]} if admin else {}),
+            **({"members": [[member, name] for member, name in self.members().items()], "sheet": self.zone_sheet()} if admin else {}),
         }
 
     def import_user(self, user_id: int, data, own_file: bool = False, admin: bool = False) -> tuple[int, int]:
@@ -1070,6 +1070,9 @@ class SafetyAssistant:
             if type(member) is not int or not member_name(name):
                 raise ValueError("members")
             members.append((member, member_name(name)))
+        sheet = data.get("sheet", "") if admin and own_file else ""
+        if sheet and not (isinstance(sheet, str) and re.fullmatch(r"[\w-]{20,100}", sheet)):
+            raise ValueError("sheet")
         place = data.get("place") or {}
         location, contractor = one_line(place.get("location", ""), 60), one_line(place.get("contractor", ""), 80)
 
@@ -1101,6 +1104,8 @@ class SafetyAssistant:
             self.set_place(user_id, location, contractor)
         if own_file and data.get("model") in AI_MODELS and self.setting("safety_model") is None:
             self.set_model(data["model"])
+        if sheet and not self.zone_sheet():
+            self.set_zone_sheet(sheet)
         self.fix_saved_endings()
         self.purge_old()
         return len({entry["day"] for entry in entries}), len(entries)
@@ -1108,6 +1113,16 @@ class SafetyAssistant:
     def setting(self, key: str) -> str | None:
         row = self.connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def zone_sheet(self) -> str:
+        return self.setting("grayzone_sheet") or ""
+
+    def set_zone_sheet(self, sheet: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES('grayzone_sheet', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sheet,),
+            )
 
     def backup_users(self) -> set[int]:
         return {row["user_id"] for row in self.connection.execute(
@@ -1159,7 +1174,7 @@ class SafetyAssistant:
         digest = hashlib.sha256(raw).hexdigest()[:16]
         message_id, _, saved = (self.setting(key) or "").partition(":")
         if saved == digest or not (message_id or any(
-            data.get(part) for part in ("entries", "contacts", "messages", "members")
+            data.get(part) for part in ("entries", "contacts", "messages", "members", "sheet")
         )):
             return
 
@@ -3633,6 +3648,10 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "→ **일지 문구 + 카톡 양식 + 전문가 보완**\n"
                 "-# 🔧 전문 용어로 바꾼 말은 `바꾸기 전 → 바꾼 후`로 알려 드립니다.\n"
                 "-# 위치 · 업체 · 위반내용 · 조치를 적어 주세요. 여러 건은 한 줄에 한 건씩."
+            ),
+            text(
+                "### 📍 그레이존 확인\n`12/28 222`　그 번호가 정상작업인지 시트에서 찾기\n"
+                "-# 명단을 그대로 붙여 넣으면 빈 곳을 채워 드립니다."
             ),
             text("### 📋 카톡 양식 보내기\n양식 글이나 캡처(최대 5장)를 보내면\n→ **일지 문구**"),
             line(),

@@ -24,6 +24,7 @@ from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
     search_words, send_chunks,
 )
+from safety_zone import answer_zone  # noqa: E402
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -1711,6 +1712,8 @@ class ShuffleBot(commands.Bot):
             await message.channel.send(view=SearchView(self, message.author.id, words))
             return
         try:
+            if await answer_zone(self, message):
+                return
             async with message.channel.typing():
                 files = any(item.filename.lower().endswith(".txt") for item in message.attachments)
                 complete = await self.restore_everyone() if files else True
