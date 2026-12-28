@@ -14,7 +14,6 @@ from datetime import date, datetime
 MAX_ROWS = 20_000
 MAX_CELLS = 300_000
 MAX_UNPACKED = 200 * 1024 * 1024
-MAX_FOUND = 6  # 번호 하나에 보여 줄 줄 수
 DATE_RE = re.compile(
     r"^\D{0,3}(?:(\d{4}|\d{2})\s*[-./년]\s*)?(\d{1,2})\s*(?:[-./]|월)\s*(\d{1,2})\s*일?\.?\s*(?:\(?[월화수목금토일](?:요일)?\)?)?(?:$|\s)"
 )
@@ -156,8 +155,9 @@ def form_columns(header) -> dict[str, int] | None:
     for at, value in enumerate(header):
         name = re.sub(r"\s", "", str(value or ""))
         for key, pattern in (
-            ("number", r"넘버|번호|TBM"), ("status", r"진행|취소|여부"), ("team", r"소속|업체|회사"),
+            ("number", r"TBM.*(넘버|번호)|^\W*\d*\W*(넘버|번호)"), ("status", r"진행|취소|여부"), ("team", r"소속|업체|회사"),
             ("sent", r"타임스탬프|Timestamp"), ("day", r"날짜|일자|작업일"),
+            ("site", r"현장|구역|라인|위치|장소"),
         ):
             if key not in columns and re.search(pattern, name, re.IGNORECASE):
                 columns[key] = at
@@ -166,7 +166,10 @@ def form_columns(header) -> dict[str, int] | None:
 
 
 def search_form(rows, columns: dict[str, int], target: date, numbers: list[int]) -> tuple[dict, dict]:
-    """The newest answer of each team for the day, and the last day each number was answered at all."""
+    """Every different answer of each team for the day, oldest first, and the last day each number was answered.
+
+    Nothing is dropped, so a cancellation can never be hidden by another answer.
+    """
     wanted = set(numbers)
     answers: dict[int, dict] = {}
     last: dict[int, date] = {}
@@ -191,13 +194,16 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
             answers.setdefault(number, {})
             if day == target:
                 team = show(get(row, "team"))
-                parts = [show(get(row, "status")) or "(빈칸)", team]
+                status, site = show(get(row, "status")) or "(빈칸)", show(get(row, "site"))
+                parts = [status, site, team]
                 if isinstance(sent, datetime):
                     parts.append(f"{sent:%m/%d %H:%M}" if sent.date() != target else f"{sent:%H:%M}")
-                answers[number].pop(team, None)
-                answers[number][team] = " · ".join(part for part in parts if part)
+                order = sent if isinstance(sent, datetime) else datetime.min
+                key = (team, site, re.sub(r"\s", "", status))
+                if key not in answers[number] or answers[number][key][0] <= order:
+                    answers[number][key] = (order, " · ".join(part for part in parts if part))
     return (
-        {number: list(teams.values()) for number, teams in answers.items()},
+        {number: [line for _, line in sorted(lines.values())] for number, lines in answers.items()},
         {number: show(day) for number, day in last.items()},
     )
 
@@ -260,7 +266,7 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
             break
     return {
         "tabs": [sheet.title for sheet in sheets],
-        "found": {str(number): [line[:300] for line in lines[:MAX_FOUND]] for number, lines in found.items()},
+        "found": {str(number): [line[:1000] for line in lines] for number, lines in found.items()},
         "cut": cut or room <= 0,
         "form": form,
         "last": last,

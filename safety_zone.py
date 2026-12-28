@@ -18,14 +18,15 @@ log = logging.getLogger("safety")
 SHEET_SETTING = "grayzone_sheet"
 MAX_SHEET_BYTES = 15 * 1024 * 1024
 MAX_NUMBERS = 30
+MAX_SHOWN = 8  # 번호 하나에 보여 줄 답의 수. 판단은 모든 답으로 한다.
 NORMAL = "정상작업진행"
 LINK_RE = re.compile(r"https://docs\.google\.com/spreadsheets/d/([\w-]{20,100})")
-DAY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:/|월)\s*(\d{1,2})(?!\d)\s*일?")
+DAY_RE = re.compile(r"(?<![\d./-])(\d{1,2})\s*(?:[/.-]|월)\s*(\d{1,2})(?![\d/-])\s*일?")
 WORDS_RE = re.compile(
     r"그레이존|오늘|어제|내일|정상|작업|진행|완료|상태|확인|여부|아닌지|인지|이야|야|맞아|맞나|알려|봐|줘|좀|번|은|는|이|의|[,·?.!~]"
 )
-ROSTER_RE = re.compile(r"^\s*(\S.*?)\s+(\d{2,4})\s*(?:번\s*)?\(?[^\n]*그레이존")
-BAD_RE = re.compile(r"비\s*정상|정상\s*(?:작업\s*)?(?:아님|불가|안)|중지|보류|불가|취소|금지|미\s*진행|미\s*완료|미\s*작업|대기|없음")
+# "홍길동 194(그레이존,천장속)". 한 줄에 번호가 여러 개일 수 있다.
+ROSTER_RE = re.compile(r"\s*([^\d]*[^\d\s])\s*(\d[\d\s,·번]*)\(?[^\d]*")
 
 
 @dataclass
@@ -33,6 +34,7 @@ class ZoneQuery:
     day: date
     numbers: list[int]
     lines: list[str] = field(default_factory=list)  # 명단을 보냈을 때만
+    unread: list[str] = field(default_factory=list)  # 번호를 읽지 못한 명단 줄
 
 
 def pick_day(text: str, today: date) -> tuple[date | None, str]:
@@ -52,16 +54,30 @@ def pick_day(text: str, today: date) -> tuple[date | None, str]:
     return None, text
 
 
-def roster_rows(lines: list[str]) -> list[tuple[int, str, int, bool]]:
-    """(line, name, number, already has a status under it) for every roster line."""
-    rows = [(at, match[1], int(match[2])) for at, line in enumerate(lines) if (match := ROSTER_RE.match(line))]
+def roster_rows(lines: list[str]) -> list[tuple[int, str, list[int], bool]]:
+    """(line, name, numbers, already has a status) for every roster line."""
+    rows = []
+    for at, line in enumerate(lines):
+        head, zone, _ = line[:200].partition("그레이존")
+        if zone and (match := ROSTER_RE.fullmatch(head)):
+            numbers = re.findall(r"\d+", match[2])
+            if max(map(len, numbers)) <= 4:
+                rows.append((at, match[1], list(map(int, numbers))))
     starts = {at for at, _, _ in rows}
     result = []
-    for at, name, number in rows:
+    for at, name, numbers in rows:
         below = lines[at + 1].strip() if at + 1 < len(lines) else ""
         inline = lines[at].rpartition(")")[2].strip() if ")" in lines[at] else ""
-        result.append((at, name, number, bool(inline) or bool(below) and at + 1 not in starts and not below.startswith("■")))
+        waiting = not below or at + 1 in starts or below.startswith("■") or "그레이존" in below
+        result.append((at, name, numbers, bool(inline) or not waiting))
     return result
+
+
+def check_size(numbers) -> list[int]:
+    numbers = list(dict.fromkeys(numbers))
+    if len(numbers) > MAX_NUMBERS:
+        raise SafetyError(f"번호는 한 번에 {MAX_NUMBERS}개까지 찾습니다. 나눠서 보내 주세요.")
+    return numbers
 
 
 def zone_query(text: str, today: date) -> ZoneQuery | None:
@@ -71,8 +87,9 @@ def zone_query(text: str, today: date) -> ZoneQuery | None:
     if rows := roster_rows(lines):
         others = [line for at, line in enumerate(lines) if at not in {row[0] for row in rows}]
         day, _ = pick_day("\n".join(others), today)
-        return ZoneQuery(day or today, list(dict.fromkeys(row[2] for row in rows))[:MAX_NUMBERS], lines)
-    if len(text) > 100 or len(lines) > 3:
+        unread = [line.strip() for line in others if "그레이존" in line and re.search(r"\d", DAY_RE.sub("", line))]
+        return ZoneQuery(day or today, check_size(number for row in rows for number in row[2]), lines, unread)
+    if len(text) > 200 or len(lines) > 3:
         return None
     day, rest = pick_day(text, today)
     named = "그레이존" in text
@@ -81,18 +98,26 @@ def zone_query(text: str, today: date) -> ZoneQuery | None:
     # "오늘 10번 완료"의 두 자리 번호는 일지 번호일 수 있다.
     size = "{3,4}" if "완료" in text and not named else "{1,4}"
     rest = WORDS_RE.sub(" ", rest).split()
+    if day is None and len(rest) > 1 and (match := re.fullmatch(r"(\d{2})(\d{2})", rest[0])):
+        # "1228 72"의 앞은 날짜다. 번호로 보면 다른 날의 답을 주게 된다.
+        day, _ = pick_day(f"{match[1]}/{match[2]}", today)
+        rest = rest[1:] if day else []
     if not rest or not all(re.fullmatch(rf"\d{size}", word) for word in rest):
         return None
-    return ZoneQuery(day or today, list(dict.fromkeys(map(int, rest)))[:MAX_NUMBERS])
+    return ZoneQuery(day or today, check_size(map(int, rest)))
 
 
-def is_normal(lines: list[str], form: bool = False) -> bool | None:
-    """True or False only when the sheet says so in words. Colors and marks are not guessed."""
-    if form:
-        lines = [line.split(" · ")[0] for line in lines]  # 소속 이름은 판단에 쓰지 않는다.
-    if any(BAD_RE.search(line) for line in lines):
-        return False
-    return True if lines and all("정상" in line for line in lines) else None
+def is_normal(result: dict, number: int) -> bool | None:
+    """True only when every answer for the day is exactly "정상 작업 진행", because the result is reported.
+
+    None means it can't be told: no answer, different answers, other words, or a sheet that isn't the form.
+    """
+    if not result.get("form"):
+        return None
+    states = {re.sub(r"\s", "", line.split(" · ")[0]) for line in result["found"].get(str(number), [])}
+    if states == {NORMAL}:
+        return True
+    return False if len(states) == 1 and "취소" in min(states) else None
 
 
 async def download(session: aiohttp.ClientSession, sheet: str) -> bytes:
@@ -152,14 +177,18 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
         if not lines:
             missing.append((number, lines is not None))
             continue
-        state = {True: f"✅ **{NORMAL}**", False: "⛔ **정상 작업 아님**", None: "❔ **판단 못 함** · 시트 내용을 보세요"}
-        filled = [line for line in lines if line]
-        mark = state[is_normal(filled, form)]
-        if len({is_normal([line], form) for line in filled}) > 1:
-            mark = "⚠️ **답이 서로 다름 · 확인 필요**"
-        blocks.append(f"**{number}번**　{mark}\n" + "\n".join(
-            f"> {plain(line, max(40, room // len(filled)))}" for line in filled or ["(빈칸)"]
-        ))
+        states = {line.split(" · ")[0].replace(" ", "") for line in lines}
+        mark = {True: f"✅ **{NORMAL}**", False: "⛔ **정상 작업 아님**", None: "❔ **판단 못 함 · 직접 확인**"}[
+            is_normal(result, number)
+        ]
+        if form and len(states) > 1:
+            mark = "⚠️ **답이 서로 다름 · 직접 확인**"
+            # 화면에 다 못 넣을 때 취소 같은 다른 답이 가려지지 않게 앞에 둔다.
+            lines = sorted(lines, key=lambda line: line.replace(" ", "").startswith(NORMAL))
+        shown = [f"> {plain(line or '(빈칸)', max(60, room // len(lines)))}" for line in lines[:MAX_SHOWN]]
+        if len(lines) > MAX_SHOWN:
+            shown.append(f"> … 외 {len(lines) - MAX_SHOWN}개")
+        blocks.append(f"**{number}번**　{mark}\n" + "\n".join(shown))
     if form:
         for number, seen in missing:
             if seen:
@@ -173,9 +202,13 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
         tabs = result["tabs"]
         names = ", ".join(plain(name, 20) for name in tabs[:8])
         blocks.append(f"-# 시트의 탭 {len(tabs)}개: {names}{' …' if len(tabs) > 8 else ''}")
+    if not form:
+        blocks.append("-# ⚠ 설문지 응답 시트가 아니라서 정상인지 판단하지 않았습니다.")
+    if query.unread:
+        blocks.append("⚠️ 번호를 읽지 못한 줄\n" + "\n".join(f"> {plain(line, 60)}" for line in query.unread[:MAX_SHOWN]))
     if result.get("cut"):
         blocks.append("-# ⚠ 시트가 커서 일부만 읽었습니다.")
-    messages = [f"### 📋 그레이존 · {day_label(query.day.isoformat())}"]
+    messages = [f"### 📋 그레이존 · {day_label(query.day.isoformat())}\n-# {today_kst():%H:%M}에 읽은 시트 기준"]
     for block in blocks:
         if len(messages[-1]) + len(block) > 1900:
             messages.append(block)
@@ -189,8 +222,8 @@ def fill_roster(query: ZoneQuery, result: dict, name: str, status: str) -> tuple
     rows = roster_rows(query.lines)
     mine = [row for row in rows if name and name in row[1]]
     lines, count = list(query.lines), 0
-    for at, _, number, done in reversed(mine or rows):
-        if not done and is_normal([line for line in result["found"].get(str(number), []) if line], result.get("form", False)):
+    for at, _, numbers, done in reversed(mine or rows):
+        if not done and all(is_normal(result, number) for number in numbers):
             lines.insert(at + 1, status)
             count += 1
     return "\n".join(lines), count
@@ -248,7 +281,9 @@ async def zone_command(bot, interaction: discord.Interaction, numbers: str, day:
         await interaction.followup.send("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
         return
     try:
-        query = zone_query(f"그레이존 {day} {numbers}", today_kst().date())
+        today = today_kst().date()
+        known = not day or pick_day(day if DAY_RE.search(day) else re.sub(r"^\s*(\d{2})(\d{2})\s*$", r"\1/\2", day), today)[0]
+        query = zone_query(f"그레이존 {day} {numbers}", today) if known else None
         if not query:
             raise SafetyError("번호를 읽지 못했습니다. 번호는 `72` 또는 `72 222`, 날짜는 `12/28`처럼 적어 주세요.")
         texts = zone_text(query, await look_up(bot, query))

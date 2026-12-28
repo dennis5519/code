@@ -1941,6 +1941,13 @@ class GrayZoneTests(ProgressBase):
         book.save(data)
         return data.getvalue()
 
+    def answers(self, *rows):
+        """A form sheet from (day, number, normal) rows."""
+        return self.book({"설문지 응답 시트1": [["타임스탬프", "이름", "2) TBM 넘버", "2-2) 작업 진행/취소여부", "3) 소속"], *(
+            [datetime(2026, 12, day, 8), "가", number, "정상 작업 진행" if normal else "전일 작업 취소", "가나"]
+            for day, number, normal in rows
+        )]})
+
     def find(self, tabs, colors=(), numbers=(222,)):
         return safety_sheet.read_book(self.book(tabs, colors), self.DAY, list(numbers))["found"].get("222")
 
@@ -1957,7 +1964,7 @@ class GrayZoneTests(ProgressBase):
         }
         for name, rows in layouts.items():
             lines = self.find({"현황": rows})
-            self.assertEqual(safety_zone.is_normal(lines), True, (name, lines))
+            self.assertTrue(lines and all("정상" in line and "중지" not in line for line in lines), (name, lines))
         rows = [[222, "정상"], [199, "중지"]]
         self.assertEqual(self.find({"12.27": [[222, "중지"]], "1228": rows}), ["222 · 정상"])
         days = [["번호", *range(1, 32)], [222, *["중지"] * 27, "정상", *["중지"] * 3]]
@@ -1977,10 +1984,10 @@ class GrayZoneTests(ProgressBase):
         numbers = [222, 72, 213, 214, 199, 500]
         result = safety_sheet.read_book(self.book({"설문지 응답 시트1": [header, *old, *rows]}), self.DAY, numbers)
         result = json.loads(json.dumps(result))
-        self.assertEqual(result["found"]["222"], ["정상 작업 진행 · 가나 · 09:10"])  # 같은 소속은 마지막 답만
+        self.assertEqual(result["found"]["222"], [f"{off} · 가나 · 08:05", "정상 작업 진행 · 가나 · 09:10"])
         text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, numbers), result)
         self.assertIn("> 전일 작업 취소 (오전/오후 종일) · 가나 · 08:00\n> 전일 작업 취소", text)
-        for part in ("**222번**　✅ **정상작업진행**", "**72번**　⛔", "**213번**　✅", "**214번**　⚠️ **답이 서로 다름",
+        for part in ("**222번**　⚠️ **답이 서로 다름", "**72번**　⛔", "**213번**　✅", "**214번**　⚠️ **답이 서로 다름",
                      "**199번**　이 날짜에 올라온 답이 없습니다. (최근 12/26)", "**500번**　시트에 없습니다"):
             self.assertIn(part, text)
         self.assertNotIn("일부만", text)
@@ -1992,11 +1999,55 @@ class GrayZoneTests(ProgressBase):
     def test_colors_and_marks_are_shown_but_not_judged(self):
         lines = self.find({"현황": [["번호", "12/27", "12/28"], [222, "", None]]}, [("C2", "FF00FF00")])
         self.assertEqual(lines, ["(초록색 칸)"])
-        self.assertIsNone(safety_zone.is_normal(lines))
-        for text, expected in (("정상작업", True), ("비정상", False), ("작업중지", False), ("O", None), ("정상 / 보류", False)):
-            self.assertIs(safety_zone.is_normal([text]), expected, text)
-        self.assertIsNone(safety_zone.is_normal(["정상", "O"]))
-        self.assertIsNone(safety_zone.is_normal([]))
+
+    def test_only_the_exact_answer_counts_as_normal(self):
+        for answers, expected in (
+            (["정상 작업 진행 · 가나 · 08:00"], True), (["정상 작업 진행", "정상작업 진행 · 다라"], True), (["전일 작업 취소 · 가나"], False),
+            (["오전 정상 작업 진행 / 오후 취소"], False), (["정상 작업 진행 (오전만)"], None), (["정상"], None), (["(빈칸)"], None),
+            (["정상 작업 진행"] * 9 + ["전일 작업 취소"], None), ([], None), (["비정상 작업 진행"], None),
+        ):
+            result = {"form": True, "found": {"222": answers}}
+            self.assertIs(safety_zone.is_normal(result, 222), expected, answers)
+            self.assertIsNone(safety_zone.is_normal({**result, "form": False}, 222))
+        self.assertIsNone(safety_zone.is_normal({"form": True, "found": {}}, 222))
+
+    def test_a_cancellation_is_never_hidden(self):
+        header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
+        ok, off = "정상 작업 진행", "전일 작업 취소 (오전/오후 종일)"
+        rows = [[datetime(2026, 12, 28, 8, n), "가", 222, ok, f"업체{n}"] for n in range(20)]
+        rows += [[datetime(2026, 12, 28, 9), "가", 222, off, "업체99"]]
+        rows += [[datetime(2026, 12, 28, 7), "가", 72, off, "가나"], [datetime(2026, 12, 28, 10), "가", 72, ok, "가나"]]
+        result = json.loads(json.dumps(safety_sheet.read_book(self.book({"응답": [header, *rows]}), self.DAY, [222, 72])))
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [222, 72]), result)
+        self.assertNotIn("✅", text)
+        self.assertIn(f"**222번**　⚠️ **답이 서로 다름 · 직접 확인**\n> {off} · 업체99 · 09:00", text)
+        self.assertIn("… 외 13개", text)
+        self.assertIn(f"> {off} · 가나 · 07:00\n> {ok} · 가나 · 10:00", text)  # 같은 소속이 답을 바꾼 경우
+
+    def test_roster_edge_cases(self):
+        good = {"tabs": [], "form": True, "found": {str(n): ["정상 작업 진행"] for n in (194, 222)}}
+        good["found"]["199"] = ["전일 작업 취소"]
+        # 한 줄에 번호가 둘이면 둘 다 정상일 때만 채운다.
+        for line, count in (("가나다 194, 222(그레이존)", 1), ("가나다 194, 199(그레이존)", 0), ("가나다 194 500(그레이존)", 0)):
+            self.assertEqual(safety_zone.fill_roster(safety_zone.zone_query(line, self.DAY), good, "", "완료")[1], count, line)
+        query = safety_zone.zone_query("12/27 명단\n가나다 194(그레이존)\nP4L 라마 222(그레이존)", self.DAY)
+        self.assertEqual((query.day, query.numbers, query.unread), (date(2026, 12, 27), [194], ["P4L 라마 222(그레이존)"]))
+        self.assertIn("번호를 읽지 못한 줄\n> P4L 라마 222", safety_zone.zone_text(query, good)[0])
+        self.assertEqual(safety_zone.fill_roster(query, good, "", "완료")[1], 1)
+        started = time.monotonic()
+        for line in ("가나다 " + "1" * 3000, "가" * 3000, "가나다 " + "1 , " * 900, " " * 3000, "그레이존 " + "9" * 3000):
+            safety_zone.zone_query(line, self.DAY)
+            safety_zone.zone_query(line + "그레이존", self.DAY)
+        self.assertLess(time.monotonic() - started, 1)
+        with self.assertRaisesRegex(SafetyError, "30개까지"):
+            safety_zone.zone_query("그레이존 " + " ".join(map(str, range(100, 131))), self.DAY)
+
+    def test_the_day_is_never_guessed_wrong(self):
+        for text in ("그레이존 12.27 72", "그레이존 12-27 72", "그레이존 1227 72", "12/27 72", "12월27일 72번", "어제 72"):
+            query = safety_zone.zone_query(text, self.DAY)
+            self.assertEqual((query.day, query.numbers), (date(2026, 12, 27), [72]), text)
+        for text in ("그레이존 13/45 72", "그레이존 12/27 12/28 72", "그레이존 12/2772", "그레이존 9999 72", "그레이존 2026-12-27 72"):
+            self.assertIsNone(safety_zone.zone_query(text, self.DAY), text)
 
     def test_questions_and_memos_are_told_apart(self):
         for text, numbers in (
@@ -2013,9 +2064,10 @@ class GrayZoneTests(ProgressBase):
     def test_roster_is_filled_only_where_the_sheet_says_so(self):
         query = safety_zone.zone_query(ROSTER, self.DAY)
         self.assertEqual(query.numbers, [194, 199, 222])
-        found = {"tabs": ["현황"], "found": {"194": ["보류"], "199": ["정상"], "222": ["정상"]}}
+        ok = ["정상 작업 진행 · 가나"]
+        found = {"tabs": ["현황"], "form": True, "found": {"194": ["보류"], "199": ok, "222": ok}}
         self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
-        found["found"]["194"] = ["정상"]
+        found["found"]["194"] = ok
         self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행")[1], 2)
         # 이름을 등록한 사람은 자기 줄만 채운다.
         self.assertEqual(safety_zone.fill_roster(query, found, "한사람", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
@@ -2024,7 +2076,7 @@ class GrayZoneTests(ProgressBase):
         text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [194, 222, 500]), found)
         self.assertIn("**194번**　✅", text)
         self.assertIn("**500번**　시트에 없습니다", text)
-        many = {"tabs": ["가" * 90] * 50, "found": {str(n): ["*" * 300] * 6 for n in range(100, 130)}}
+        many = {"tabs": ["가" * 90] * 50, "form": True, "found": {str(n): ["*" * 300] * 6 for n in range(100, 130)}}
         for numbers in ([100], range(100, 130)):
             texts = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, list(numbers)), many)
             self.assertLessEqual(max(map(len, texts)), 2000)
@@ -2041,7 +2093,7 @@ class GrayZoneTests(ProgressBase):
         return SimpleNamespace(safety=self.assistant, is_admin_id=lambda user_id: admin, restore_members=AsyncMock())
 
     async def test_link_then_question_then_roster(self):
-        data = self.book({"현황": [["번호", "12/27", "12/28"], [194, "정상", "중지"], [222, "중지", "정상"]]})
+        data = self.answers((28, 194, False), (28, 222, True), (27, 222, False))
 
         async def handler(request):
             return web.Response(body=data)
@@ -2081,7 +2133,7 @@ class GrayZoneTests(ProgressBase):
         self.assertEqual(self.assistant.zone_sheet(), "a" * 30)
 
     async def test_slash_command(self):
-        data = self.book({"현황": [["번호", "12/27", "12/28"], [72, "정상", "중지"], [222, "중지", "정상"]]})
+        data = self.answers((27, 72, True), (28, 72, False), (28, 222, True))
 
         async def handler(request):
             return web.Response(body=data)
@@ -2104,7 +2156,9 @@ class GrayZoneTests(ProgressBase):
         self.assertIn("12/27", await ask("12/27 72"))  # 번호 칸에 날짜까지 적어도 된다.
         both = await ask("72, 222", "오늘")
         self.assertIn("**222번**　✅", both)
-        self.assertIn("번호를 읽지 못했습니다", await ask("대차 보양"))
+        for numbers, day in (("대차 보양", ""), ("72", "모레"), ("72", "28일"), ("72", "13/45")):
+            self.assertIn("번호를 읽지 못했습니다", await ask(numbers, day), (numbers, day))
+        self.assertIn("12/27", await ask("72", "1227"))
         client.can_use_safety = lambda user_id: False
         self.assertIn("사용 권한이 없습니다", await ask("72"))
         self.assertIsNotNone(discord_bot.tree.get_command("그레이존"))
