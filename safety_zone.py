@@ -78,8 +78,8 @@ def zone_query(text: str, today: date) -> ZoneQuery | None:
     named = "그레이존" in text
     if day is None and not named:
         return None
-    # 두 자리 번호는 일지 번호일 수 있어 "그레이존"이라고 적었을 때만 받는다.
-    size = "{1,4}" if named else "{3,4}"
+    # "오늘 10번 완료"의 두 자리 번호는 일지 번호일 수 있다.
+    size = "{3,4}" if "완료" in text and not named else "{1,4}"
     rest = WORDS_RE.sub(" ", rest).split()
     if not rest or not all(re.fullmatch(rf"\d{size}", word) for word in rest):
         return None
@@ -154,11 +154,12 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
             continue
         state = {True: f"✅ **{NORMAL}**", False: "⛔ **정상 작업 아님**", None: "❔ **판단 못 함** · 시트 내용을 보세요"}
         filled = [line for line in lines if line]
-        shown = " / ".join(filled) or "(빈칸)"
         mark = state[is_normal(filled, form)]
         if len({is_normal([line], form) for line in filled}) > 1:
             mark = "⚠️ **답이 서로 다름 · 확인 필요**"
-        blocks.append(f"**{number}번**　{mark}\n> {plain(shown, room)}")
+        blocks.append(f"**{number}번**　{mark}\n" + "\n".join(
+            f"> {plain(line, max(40, room // len(filled)))}" for line in filled or ["(빈칸)"]
+        ))
     if form:
         for number, seen in missing:
             if seen:

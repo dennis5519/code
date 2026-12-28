@@ -1979,6 +1979,7 @@ class GrayZoneTests(ProgressBase):
         result = json.loads(json.dumps(result))
         self.assertEqual(result["found"]["222"], ["정상 작업 진행 · 가나 · 09:10"])  # 같은 소속은 마지막 답만
         text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, numbers), result)
+        self.assertIn("> 전일 작업 취소 (오전/오후 종일) · 가나 · 08:00\n> 전일 작업 취소", text)
         for part in ("**222번**　✅ **정상작업진행**", "**72번**　⛔", "**213번**　✅", "**214번**　⚠️ **답이 서로 다름",
                      "**199번**　이 날짜에 올라온 답이 없습니다. (최근 12/26)", "**500번**　시트에 없습니다"):
             self.assertIn(part, text)
@@ -2000,7 +2001,7 @@ class GrayZoneTests(ProgressBase):
     def test_questions_and_memos_are_told_apart(self):
         for text, numbers in (
             ("12/28 222", [222]), ("12월 28일 222번 정상작업인지 확인해줘".replace("확인해줘", "알려줘"), [222]), ("오늘 222번", [222]),
-            ("그레이존 222, 199", [222, 199]), ("그레이존 12/28일 94번", [94]),
+            ("그레이존 222, 199", [222, 199]), ("12/28 72", [72]), ("12/28  72번 43번", [72, 43]), ("오늘 7번", [7]), ("그레이존 12/28일 94번", [94]),
         ):
             query = safety_zone.zone_query(text, self.DAY)
             self.assertEqual((query.day, query.numbers), (self.DAY, numbers), text)
