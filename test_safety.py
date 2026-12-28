@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import io
+import json
 import os
 import re
 import time
@@ -1962,6 +1963,30 @@ class GrayZoneTests(ProgressBase):
         days = [["번호", *range(1, 32)], [222, *["중지"] * 27, "정상", *["중지"] * 3]]
         self.assertEqual(self.find({"11월": [[222, "중지"]], "12월": days}), ["정상"])
         self.assertEqual(self.find({"현황": [["12/28", "12/29"], [2220, 1222]]}), None)
+
+    def test_form_answers_with_many_rows(self):
+        header = ["타임스탬프", "1) 이름", "2) TBM 넘버", "2-2) 작업 진행/취소여부", "3) 소속"]
+        ok, off = "정상 작업 진행", "전일 작업 취소 (오전/오후 종일)"
+        old = [[datetime(2026, 12, 27, 8), "가", 222, off, "가나"]] * 21000
+        rows = [
+            [datetime(2026, 12, 28, 8, 5), "가", 222, off, "가나"], [datetime(2026, 12, 28, 9, 10), "가", 222, ok, "가나"],
+            [datetime(2026, 12, 28, 8), "나", 72, off, "가나"], [datetime(2026, 12, 28, 8), "나", 72, off, "다라"],
+            [datetime(2026, 12, 28, 8), "나", 213, ok, "작업중지팀"], [datetime(2026, 12, 28, 8), "나", 214, ok, "가나"],
+            [datetime(2026, 12, 28, 9), "나", 214, off, "다라"], [datetime(2026, 12, 26, 9), "나", 199, ok, "다라"],
+        ]
+        numbers = [222, 72, 213, 214, 199, 500]
+        result = safety_sheet.read_book(self.book({"설문지 응답 시트1": [header, *old, *rows]}), self.DAY, numbers)
+        result = json.loads(json.dumps(result))
+        self.assertEqual(result["found"]["222"], ["정상 작업 진행 · 가나 · 09:10"])  # 같은 소속은 마지막 답만
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, numbers), result)
+        for part in ("**222번**　✅ **정상작업진행**", "**72번**　⛔", "**213번**　✅", "**214번**　⚠️ **답이 서로 다름",
+                     "**199번**　이 날짜에 올라온 답이 없습니다. (최근 12/26)", "**500번**　시트에 없습니다"):
+            self.assertIn(part, text)
+        self.assertNotIn("일부만", text)
+        # 작업 날짜 칸이 따로 있으면 올린 날보다 먼저 본다.
+        rows = [["타임스탬프", "1) 작업 날짜", *header[2:]], [datetime(2026, 12, 27, 18), datetime(2026, 12, 28), "213, 222", ok, "가나"]]
+        found = safety_sheet.read_book(self.book({"응답": rows}), self.DAY, [222])["found"]
+        self.assertEqual(found, {"222": ["정상 작업 진행 · 가나 · 12/27 18:00"]})
 
     def test_colors_and_marks_are_shown_but_not_judged(self):
         lines = self.find({"현황": [["번호", "12/27", "12/28"], [222, "", None]]}, [("C2", "FF00FF00")])

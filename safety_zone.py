@@ -86,8 +86,10 @@ def zone_query(text: str, today: date) -> ZoneQuery | None:
     return ZoneQuery(day or today, list(dict.fromkeys(map(int, rest)))[:MAX_NUMBERS])
 
 
-def is_normal(lines: list[str]) -> bool | None:
+def is_normal(lines: list[str], form: bool = False) -> bool | None:
     """True or False only when the sheet says so in words. Colors and marks are not guessed."""
+    if form:
+        lines = [line.split(" · ")[0] for line in lines]  # 소속 이름은 판단에 쓰지 않는다.
     if any(BAD_RE.search(line) for line in lines):
         return False
     return True if lines and all("정상" in line for line in lines) else None
@@ -123,7 +125,7 @@ async def read_sheet(data: bytes, day: date, numbers: list[int]) -> dict:
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        output, errors = await asyncio.wait_for(process.communicate(data), timeout=60)
+        output, errors = await asyncio.wait_for(process.communicate(data), timeout=150)
     except asyncio.TimeoutError as error:
         process.kill()
         await process.wait()
@@ -143,21 +145,30 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
         return discord.utils.escape_markdown(value[:limit] + ("…" if len(value) > limit else ""))
 
     blocks, missing = [], []
+    form, last = result.get("form", False), result.get("last", {})
     room = max(60, 700 // max(1, len(query.numbers)))
     for number in query.numbers:
         lines = result["found"].get(str(number))
         if not lines:
             missing.append((number, lines is not None))
             continue
-        state = {True: f"✅ **{NORMAL}**", False: "⚠️ **정상 아님 · 확인 필요**", None: "❔ **판단 못 함** · 시트 내용을 보세요"}
+        state = {True: f"✅ **{NORMAL}**", False: "⛔ **정상 작업 아님**", None: "❔ **판단 못 함** · 시트 내용을 보세요"}
         filled = [line for line in lines if line]
         shown = " / ".join(filled) or "(빈칸)"
-        blocks.append(f"**{number}번**　{state[is_normal(filled)]}\n> {plain(shown, room)}")
-    if known := [str(number) for number, seen in missing if seen]:
+        mark = state[is_normal(filled, form)]
+        if len({is_normal([line], form) for line in filled}) > 1:
+            mark = "⚠️ **답이 서로 다름 · 확인 필요**"
+        blocks.append(f"**{number}번**　{mark}\n> {plain(shown, room)}")
+    if form:
+        for number, seen in missing:
+            if seen:
+                when = f" (최근 {last[str(number)]})" if str(number) in last else ""
+                blocks.append(f"🔎 **{number}번**　이 날짜에 올라온 답이 없습니다.{when}")
+    elif known := [str(number) for number, seen in missing if seen]:
         blocks.append(f"🔎 **{', '.join(known)}번**　번호는 있는데 이 날짜 칸을 못 찾았습니다.")
     if unknown := [str(number) for number, seen in missing if not seen]:
         blocks.append(f"🔎 **{', '.join(unknown)}번**　시트에 없습니다.")
-    if missing:
+    if missing and not form:
         tabs = result["tabs"]
         names = ", ".join(plain(name, 20) for name in tabs[:8])
         blocks.append(f"-# 시트의 탭 {len(tabs)}개: {names}{' …' if len(tabs) > 8 else ''}")
@@ -178,7 +189,7 @@ def fill_roster(query: ZoneQuery, result: dict, name: str, status: str) -> tuple
     mine = [row for row in rows if name and name in row[1]]
     lines, count = list(query.lines), 0
     for at, _, number, done in reversed(mine or rows):
-        if not done and is_normal([line for line in result["found"].get(str(number), []) if line]):
+        if not done and is_normal([line for line in result["found"].get(str(number), []) if line], result.get("form", False)):
             lines.insert(at + 1, status)
             count += 1
     return "\n".join(lines), count

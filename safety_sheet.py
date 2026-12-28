@@ -150,6 +150,58 @@ def search(cells: dict, year: int, target: date, numbers: list[int], whole: bool
     return found
 
 
+def form_columns(header) -> dict[str, int] | None:
+    """Columns of a Google Forms answer sheet: one answer in each row, newest at the bottom."""
+    columns: dict[str, int] = {}
+    for at, value in enumerate(header):
+        name = re.sub(r"\s", "", str(value or ""))
+        for key, pattern in (
+            ("number", r"넘버|번호|TBM"), ("status", r"진행|취소|여부"), ("team", r"소속|업체|회사"),
+            ("sent", r"타임스탬프|Timestamp"), ("day", r"날짜|일자|작업일"),
+        ):
+            if key not in columns and re.search(pattern, name, re.IGNORECASE):
+                columns[key] = at
+                break
+    return columns if {"number", "status"} <= columns.keys() and columns.keys() & {"sent", "day"} else None
+
+
+def search_form(rows, columns: dict[str, int], target: date, numbers: list[int]) -> tuple[dict, dict]:
+    """The newest answer of each team for the day, and the last day each number was answered at all."""
+    wanted = set(numbers)
+    answers: dict[int, dict] = {}
+    last: dict[int, date] = {}
+
+    def get(row, key: str):
+        at = columns.get(key)
+        return row[at] if at is not None and at < len(row) else None
+
+    for row in rows:
+        value = get(row, "number")
+        if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
+            hits = wanted & set(map(int, re.findall(r"\d+", value)))  # "213, 214"처럼 한 칸에 여러 번호
+        else:
+            hits = wanted & {as_number(value)}
+        if not hits:
+            continue
+        sent = get(row, "sent")
+        day = as_date(get(row, "day"), target.year) or as_date(sent, target.year)
+        for number in hits:
+            if day and day <= target:
+                last[number] = max(day, last.get(number, day))
+            answers.setdefault(number, {})
+            if day == target:
+                team = show(get(row, "team"))
+                parts = [show(get(row, "status")) or "(빈칸)", team]
+                if isinstance(sent, datetime):
+                    parts.append(f"{sent:%m/%d %H:%M}" if sent.date() != target else f"{sent:%H:%M}")
+                answers[number].pop(team, None)
+                answers[number][team] = " · ".join(part for part in parts if part)
+    return (
+        {number: list(teams.values()) for number, teams in answers.items()},
+        {number: show(day) for number, day in last.items()},
+    )
+
+
 def read_tab(sheet, room: int) -> dict:
     cells, colors = {}, {}
     for row_number, row in enumerate(sheet.iter_rows(), 1):
@@ -179,8 +231,18 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
     today = [sheet for sheet in sheets if days[sheet.title] == target]
     others = [sheet for sheet in sheets if days[sheet.title] is None]
     found: dict[int, list[str]] = {}
-    room = MAX_CELLS
-    for group in (today, others):
+    last: dict[int, str] = {}
+    form = False
+    for sheet in sheets:
+        rows = sheet.iter_rows(values_only=True)
+        if columns := form_columns(next(rows, ())):
+            form = True
+            result, days_seen = search_form(rows, columns, target, numbers)
+            last.update(days_seen)
+            for number, lines in result.items():
+                found[number] = found.get(number, []) + lines
+    room, cut = MAX_CELLS, False
+    for group in () if form else (today, others):
         for sheet in group:
             if room <= 0:
                 break
@@ -188,6 +250,7 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
             if month and int(month[1]) != target.month and group is others:
                 continue
             cells = read_tab(sheet, room)
+            cut = cut or (sheet.max_row or 0) > MAX_ROWS
             room -= len(cells)
             result = search(cells, target.year, target, numbers, group is today, int(month[1]) if month else None)
             for number, lines in result.items():
@@ -198,7 +261,9 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
     return {
         "tabs": [sheet.title for sheet in sheets],
         "found": {str(number): [line[:300] for line in lines[:MAX_FOUND]] for number, lines in found.items()},
-        "cut": room <= 0,
+        "cut": cut or room <= 0,
+        "form": form,
+        "last": last,
     }
 
 
