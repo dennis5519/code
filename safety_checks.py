@@ -1,6 +1,6 @@
 """작업별 점검 목록. 버튼으로 고르면 AI 없이 바로 일지 문구가 된다.
 
-공도구, 비계, 보호구, 정리정돈처럼 현장 부적합 건수에 안 들어가거나 제한되는 항목은 넣지 않는다.
+공도구, 비계, 정리정돈처럼 현장 부적합 건수에 안 들어가거나 금지된 항목은 넣지 않는다. 보호구는 하루 1건만 된다.
 """
 import re
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ class Check:
     violation: str  # 위반내용. "~로 인한"이 뒤에 붙는다.
     method: str     # 개선방법. "~에 대해 지도 및 조언"이 뒤에 붙는다.
     source: str     # 기인물
+    banned: bool = False  # 나중에 금지된 항목. 번호가 밀리지 않게 자리만 남긴다.
 
 
 @dataclass(frozen=True)
@@ -89,11 +90,19 @@ WORKS = {
         Check("끼임", "회전체에 방호덮개가 있는지", "회전체 방호덮개 미설치", "방호덮개 설치 방법", "회전체"),
     )),
     "chem": Work("화학물질·밀폐공간", "🧪", r"화학|약품|케미|유기용제|도장|에폭시|밀폐|탱크|질소", (
-        Check("화학물질 누출", "용기에 이름과 경고표지가 있는지", "화학물질 용기 경고표지 미부착", "경고표지 부착 방법", "화학물질 용기"),
+        Check("화학물질 누출", "용기에 이름과 경고표지가 있는지", "화학물질 용기 경고표지 미부착", "경고표지 부착 방법", "화학물질 용기", banned=True),  # GHS
         Check("화학물질 누출", "용기 뚜껑이 닫혀 있는지", "화학물질 용기 뚜껑 개방 방치", "용기 밀폐 보관 방법", "화학물질 용기"),
         Check("화학물질 누출", "용기 아래에 누출 받침이 있는지", "화학물질 누출 받침 미설치", "누출 받침 설치 방법", "화학물질 용기"),
         Check("산소결핍", "밀폐공간 입구에 출입금지 표시가 있는지", "밀폐공간 출입금지 표지 미부착", "표지 부착 및 출입통제 방법", "밀폐공간"),
         Check("산소결핍", "환기팬이 돌고 있는지", "밀폐공간 환기설비 미가동", "환기설비 가동 방법", "밀폐공간"),
+        Check("화재", "화학물질 보관 장소에 소화기가 있는지", "화학물질 보관 장소 소화기 미비치", "소화기 비치 방법", "화학물질"),
+    )),
+    "gear": Work("보호구 (하루 1건만)", "🦺", r"보호구|안전모|안전고리|안전벨트|보안경", (
+        Check("추락", "높은 곳에서 안전고리를 걸었는지", "고소작업 중 안전고리 미체결", "안전고리 체결 방법", "안전대"),
+        Check("낙하", "안전모 턱끈을 조였는지", "안전모 턱끈 미체결", "턱끈 체결 방법", "안전모"),
+        Check("비래", "연마·절단할 때 보안경을 썼는지", "연마 작업 중 보안경 미착용", "보안경 착용 방법", "보안경"),
+        Check("베임", "날카로운 자재를 잡을 때 장갑을 꼈는지", "절단 자재 취급 시 보호장갑 미착용", "보호장갑 착용 방법", "보호장갑"),
+        Check("이상온도 접촉", "용접할 때 용접면을 썼는지", "용접 작업 중 용접면 미착용", "용접면 착용 방법", "용접면"),
     )),
 }
 MAX_WORKS = 4
@@ -109,10 +118,15 @@ def find_works(text: str) -> list[str]:
     return [key for _, key in sorted(found)][:MAX_WORKS]
 
 
+def open_checks(key: str) -> list[Check]:
+    return [check for check in WORKS[key].checks if not check.banned]
+
+
 def get_check(value: str) -> Check | None:
     key, _, index = value.partition(":")
     checks = WORKS[key].checks if key in WORKS else ()
-    return checks[int(index)] if index.isdigit() and int(index) < len(checks) else None
+    found = checks[int(index)] if index.isdigit() and int(index) < len(checks) else None
+    return None if found and found.banned else found
 
 
 def with_particle(word: str) -> str:

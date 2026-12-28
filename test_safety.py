@@ -551,7 +551,7 @@ class ProgressTests(ProgressBase):
             self.assertGreaterEqual(len(items), 5)
             for hazard, text in items:
                 self.assertIn(hazard, safety.HAZARD_TYPES)
-                self.assertFalse(any(word in text for word in safety.FORBIDDEN_WORDS))
+                self.assertEqual(safety.forbidden_in(text), [])
 
 
 FULL_FORM = """[부적합 현황공유] 1226-안전 [번호]
@@ -1032,11 +1032,11 @@ class FindTests(ProgressBase):
 
     def test_every_check_makes_a_valid_entry(self):
         for key, work in safety.WORKS.items():
-            self.assertEqual(len(work.checks), 5)
-            for check in work.checks:
+            self.assertEqual(len(safety.open_checks(key)), 5)
+            for check in safety.open_checks(key):
                 with self.subTest(check=check.violation):
                     self.assertIn(check.hazard, safety.HAZARD_TYPES)
-                    self.assertIsNone(safety.PROTECTIVE_GEAR_RE.search(check.violation))
+                    self.assertEqual(bool(safety.PROTECTIVE_GEAR_RE.search(check.violation)), key == "gear")
                     answer = safety.write_entry(1, "2026-12-21", check, "P4L 7F", "CHENC", "manager")
                     self.assertEqual(review_output(answer), answer)  # 고칠 것도 경고할 것도 없다.
                     entry = safety.parse_entries(answer)[1]
@@ -1920,6 +1920,62 @@ ROSTER = """■P4L - 사내
 라마바 199(그레이존)
 오전 작업완료 (정상작업진행)
 한사람 222(그레이존,천장속"""
+
+
+class ForbiddenTests(ProgressBase):
+    def test_every_forbidden_topic(self):
+        for text, names in (
+            ("스프링 쿨러 헤드 커버 미설치", ["스프링쿨러"]), ("스프링클러 커버", ["스프링쿨러"]), ("운반대차 2대 손잡이 없음", ["대차 손잡이"]),
+            ("손잡이 없는 대차 사용", ["대차 손잡이"]), ("GHS 라벨 미부착", ["GHS"]), ("tbm 참석 중", ["TBM"]), ("자재 실명제 미부착", ["실명제"]),
+            ("그라인더 보조손잡이 미사용", []), ("대차 스토퍼 미체결", []), ("대차 보양 파손. 문 손잡이 파손", []),
+        ):
+            self.assertEqual(safety.forbidden_in(text), names, text)
+        text = ENTRY.replace("7F 충돌", "7F 대차 손잡이 탈락으로 인한 충돌")
+        self.assertIn("금지어가 있습니다: 대차 손잡이", review_output(text))
+        self.assertIsNone(safety.get_check("chem:0"))  # GHS 항목. 옛 메뉴의 다른 번호는 그대로다.
+        self.assertEqual(safety.get_check("chem:1").violation, "화학물질 용기 뚜껑 개방 방치")
+
+    async def test_journal_warns_about_saved_ones(self):
+        gear = "안전모 턱끈 미체결로 인한 낙하 위험 확인"
+        await self.send(self.at(28), "\n\n".join((
+            ENTRY.replace("7F 충돌", "7F 스프링쿨러 커버 미설치로 인한 충돌"),
+            ENTRY.replace("1번", "2번").replace("7F 충돌 위험 확인", f"8F {gear}"),
+            ENTRY.replace("1번", "3번").replace("7F 충돌 위험 확인", f"9F {gear}"),
+        )))
+        client = SimpleNamespace(safety=self.assistant)
+        shown = str(JournalDayView(client, 1, "2026-12-28").to_components())
+        self.assertIn("적으면 안 되는 내용** · 1번(스프링쿨러)", shown)
+        self.assertIn("보호구가 2건입니다(2번, 3번)", shown)
+        with patch("safety.today_kst", return_value=self.at(28)):
+            self.assertIn("오늘 보호구 1건을 이미 썼습니다", str(safety.FindView(client, 1, ["gear"]).to_components()))
+        with patch("safety.today_kst", return_value=self.at(29)):
+            self.assertNotIn("이미 썼습니다", str(safety.FindView(client, 1, ["gear"]).to_components()))
+
+    async def test_scan_takes_one_protective_gear_a_day(self):
+        def form(floor, problem, day=18):
+            return SCAN_FORM.replace("7F", f"{floor}F").replace("1218-안전 12", f"12{day}-안전 {floor}").replace(
+                "보관함 스토퍼 미체결", problem)
+
+        text = "\n\n".join((
+            form(1, "안전모 턱끈 미체결"), form(2, "안전고리 미체결"), form(3, "안전고리 미체결", 17), form(4, "스프링쿨러 커버 미설치"),
+            form(5, "운반대차 손잡이 없음"), form(6, "덮개 미고정"),
+        ))
+        self.assertIn("덮개 미고정", text)
+        items = safety_scan.scan_text(text, date(2026, 12, 21), "~~~").items
+        self.assertEqual([safety.is_countable(item) for item in items].count(True), 4)
+
+        async def ask(messages, now, key):
+            source = messages[0]["content"][0]["text"]
+            problem = next(word for word in ("안전모 턱끈", "안전고리", "덮개") if word in source)
+            return ENTRY.replace("7F 충돌", f"{safety_scan.form_field(source, '위치')} {problem} 불량으로 인한 충돌")
+
+        self.assistant.ask = ask
+        self.assistant.call = AsyncMock(return_value="\n".join(f"{n}|O" for n in range(1, 9)))
+        with patch("safety.today_kst", return_value=self.at(21)), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}):
+            rows, _, _ = await self.assistant.collect(1, [i for i in items if safety.is_countable(i)], set(), AsyncMock())
+        self.assertEqual(sorted(row["day"] for row in rows if safety.is_gear(row)), ["2026-12-17", "2026-12-18"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([item.rejected for item in items].count(safety.GEAR_LIMIT), 1)
 
 
 class ShortTextTests(ProgressBase):

@@ -18,7 +18,7 @@ from pathlib import Path
 import aiohttp
 import discord
 
-from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, with_particle
+from safety_checks import MAX_WORKS, WORKS, Check, find_works, get_check, open_checks, with_particle
 from safety_scan import (
     JUDGE_PROMPT, MAX_SCAN_BYTES, MAX_SCAN_LINES, PHONE_RE, FORM_RE, SCAN_PROMPT, Found, found_key, Scan, decode, judge_prompt, part_prompt,
     read_answer, read_judgement, scan_text,
@@ -73,7 +73,19 @@ HAZARD_TYPES = (
     "추락", "낙하", "전도", "깔림", "충돌", "비래", "붕괴", "도괴", "끼임", "협착", "절단", "베임", "찔림",
     "감전", "화재", "폭발", "이상온도 접촉", "화학물질 누출", "접촉", "산소결핍", "기타",
 )
-FORBIDDEN_WORDS = ("샵장", "샾장", "정리정돈", "체크리스트", "SOP", "실명제")
+# 사용자가 받은 일지 작성 금지 목록. 이름과, 띄어쓰기를 뺀 글에서 찾을 말이다.
+FORBIDDEN_TOPICS = {
+    "샵장": r"샵장|샾장", "정리정돈": r"정리정돈", "체크리스트": r"체크리스트", "SOP": r"SOP", "실명제": r"실명제",
+    "스프링쿨러": r"스프링[쿨클]러", "대차 손잡이": r"(?:대차|카트|운반구)[^.|\n]{0,15}손잡이|손잡이[^.|\n]{0,10}(?:대차|카트|운반구)",
+    "GHS": r"GHS", "TBM": r"TBM",
+}
+
+
+def forbidden_in(text: str) -> list[str]:
+    text = re.sub(r"[^\S\n]", "", text)
+    return [name for name, pattern in FORBIDDEN_TOPICS.items() if re.search(pattern, text, re.IGNORECASE)]
+
+
 
 SHORT_PROMPT = """건설현장 안전점검일지 문구를 손으로 쓰는 작은 칸에 들어가게 줄인다.
 입력은 한 줄에 `번호|점검내용|조치결과`다. 같은 형식으로 한 줄씩, 모든 번호를 순서대로 출력하고 다른 말은 쓰지 않는다.
@@ -120,6 +132,7 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 # 4. 일지 금지사항
 - 사람 이름과 전화번호 금지. "해당 작업자", "관리자"로 바꾼다.
 - 샵장, 정리정돈, 체크리스트, SOP, 실명제 관련 내용 금지
+- 스프링쿨러, 대차 손잡이, GHS(화학물질 용기 경고표지), TBM 관련 내용 금지
 - 공정관리, 작업지시, 공사 진행사항 등 공사관리자 직무내용 금지
 - 보호구 지적은 하루 3건 중 1건만 가능
 - "조치완료", "교육실시" 같은 단순 문구만 쓰는 것 금지
@@ -224,12 +237,19 @@ C. "추천 + 위치나 작업" → 5분 안에 눈으로 볼 수 있는 점검 �
 MAIN_KIND = "현장 부적합"
 OTHER_KIND = "기타점검"
 JOURNAL_DAYS = 90
-PROTECTIVE_GEAR_RE = re.compile(r"보호구|안전모|안전화|안전벨트|안전고리|안전대(?!\s*(?:부착|걸이))|보안경|보안면|방진마스크|귀마개|용접면")
+PROTECTIVE_GEAR_RE = re.compile(r"보호구|안전모|안전화|안전벨트|안전고리|안전대(?!\s*(?:부착|걸이))|보안경|보안면|방진마스크|귀마개|용접면|장갑")
+GEAR_LIMIT = "보호구는 하루 1건"
+
+
+def is_gear(row) -> bool:
+    return row["kind"] == MAIN_KIND and bool(PROTECTIVE_GEAR_RE.search(f"{row['title']} {row['inspection']}"))
+
+
 IMPROVED_RE = re.compile(r"개선\s*(?:상태|완료)?\s*확인")
 IMPROVED_TEXT = "개선 상태 확인"
 DAILY_GOAL = 3
 WEEKLY_GOAL = 15
-# 하루 3건에서 빠지는 공도구, 비계와 하루 1건만 되는 보호구는 넣지 않는다.
+# 하루 3건에서 빠지는 공도구, 비계, 하루 1건만 되는 보호구, 금지 항목(FORBIDDEN_TOPICS)은 넣지 않는다.
 DAILY_THEMES = (
     ("추락", (
         ("추락", "개구부 덮개가 고정돼 있고 추락주의 표시가 있는지"),
@@ -432,7 +452,7 @@ def check_short(row, inspection: str, action: str) -> tuple[str, str] | None:
         return None
     if ("개선" in action) != ("개선" in row["action"]) or PHONE_RE.search(text) or "[" in text and "[" not in source:
         return None
-    if any(word.lower() in text.lower() for word in FORBIDDEN_WORDS):
+    if forbidden_in(text):
         return None
     if any(word in inspection.replace(f"미{word}", "") for word in re.findall(r"미([가-힣]{2})", row["inspection"])):
         return None  # "미체결"이 "체결"로 뒤집혔다.
@@ -617,7 +637,7 @@ def names_in(text: str) -> set[str]:
 def entry_warnings(number: int, entry: dict, names: set[str] = frozenset()) -> list[str]:
     text = f"{entry['title']} {entry['inspection']} {entry['action']}"
     warnings = [f"{number}번 일지에 사람 이름으로 보이는 '{name}'이(가) 있습니다." for name in sorted(names) if name in text]
-    found = [word for word in FORBIDDEN_WORDS if word.lower() in text.lower()]
+    found = forbidden_in(text)
     if found:
         warnings.append(f"{number}번 일지에 금지어가 있습니다: {', '.join(found)}")
     return warnings
@@ -908,7 +928,7 @@ def review_output(text: str) -> str:
         if field == "재해유형" and value not in HAZARD_TYPES:
             warnings.append(f"{number}번 재해유형 '{value}'은(는) 일지 목록에 없습니다.")
         if field == "점검내용" or field.startswith("조치결과"):
-            found = [word for word in FORBIDDEN_WORDS if word.lower() in value.lower()]
+            found = forbidden_in(value)
             if found:
                 warnings.append(f"{number}번 {field}에 금지어가 있습니다: {', '.join(found)}")
     if warnings:
@@ -1473,7 +1493,7 @@ class SafetyAssistant:
                 notes.append(f"{row['number']}번은 {day_label(old['day'])} {old['number']}번과 내용이 같습니다.")
         gear = [
             row["number"] for row in kept
-            if row["kind"] == MAIN_KIND and PROTECTIVE_GEAR_RE.search(f"{row['title']} {row['inspection']}")
+            if is_gear(row)
         ]
         if len(gear) > 1 and any(number in entries for number in gear):
             numbers = ", ".join(f"{number}번" for number in gear)
@@ -1866,6 +1886,9 @@ class SafetyAssistant:
         if problem and not chosen:
             raise SafetyError(problem)
 
+        # 보호구는 하루 1건만 쓸 수 있어, 자동으로 뽑을 때 날짜마다 한 건만 만든다.
+        gear_days = {row["day"] for row in written if row["user_id"] == user_id and is_gear(row)}
+
         async def work() -> None:
             nonlocal working
             while waiting and len(rows) + working < goal:
@@ -1880,6 +1903,13 @@ class SafetyAssistant:
             if key in self.everyone_collected():
                 item.done = item.known = True  # 고르는 사이에 다른 대원이 먼저 취합했다.
                 return
+            gear_day = item.day.isoformat() if item.day else ""
+            gear = judge and bool(PROTECTIVE_GEAR_RE.search(f"{item.title}\n{item.text}" if item.by_ai else item.title))
+            if gear and gear_day in gear_days:
+                item.rejected = GEAR_LIMIT
+                return
+            if gear:
+                gear_days.add(gear_day)
             self.claims.add(key)
             item.claimed = True
             day = item.day or today
@@ -1889,15 +1919,16 @@ class SafetyAssistant:
                 answer = review_output(await self.ask(messages, when, SCAN_MODEL))
             except SafetyError as error:
                 errors.append(str(error))
+                if gear:
+                    gear_days.discard(gear_day)
                 if len(errors) >= SCAN_AT_ONCE:
                     waiting.clear()
                 return
             item.done = True
             entries = [
                 entry for entry in parse_entries(answer).values()
-                if entry and (entry["kind"] == MAIN_KIND or not judge) and not any(
-                    word.lower() in entry_text(entry).lower() for word in FORBIDDEN_WORDS
-                )
+                if entry and (entry["kind"] == MAIN_KIND or not judge)
+                and not forbidden_in(f"{entry['title']}\n{entry_text(entry)}")
             ]
             if not entries:
                 item.rejected = "일지 규칙에 안 맞음"
@@ -1914,6 +1945,11 @@ class SafetyAssistant:
                 if judge and len(rows) >= goal:
                     item.done = len(rows) > size  # 자리가 없어 못 넣은 것은 다음에 다시 뽑는다.
                     break
+                if judge and not gear and is_gear(row):
+                    if row["day"] in gear_days:
+                        item.rejected = GEAR_LIMIT
+                        continue
+                    gear_days.add(row["day"])
                 if any(same_finding(row, old) for old in written):
                     # 메모로 직접 썼거나 기억하기 전에 취합한 것도 다시 넣지 않는다.
                     self.remember_collected(user_id, [row["key"]])
@@ -2454,8 +2490,7 @@ def is_countable(item: Found) -> bool:
     problem = f"{item.title}\n{item.text}" if item.by_ai else item.title
     return bool(
         not item.done and not item.rejected and (item.day is None or item.day <= today_kst().date())
-        and not OTHER_WORDS_RE.search(problem) and not PROTECTIVE_GEAR_RE.search(problem)
-        and not any(word.lower() in problem.lower() for word in FORBIDDEN_WORDS)
+        and not OTHER_WORDS_RE.search(problem) and not forbidden_in(problem)
     )
 
 
@@ -3388,7 +3423,7 @@ class FindingModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=private, thinking=True)
         location, violation = one_line(self.location.value, 60), one_line(self.violation.value, 100).rstrip(" .,")
         contractor = one_line(self.contractor.value, 80)
-        banned = [word for word in FORBIDDEN_WORDS if word.lower() in violation.lower()]
+        banned = forbidden_in(violation)
         if any(PRACTICE_MARK in value for value in (location, violation, contractor)):
             await interaction.followup.send("⚠️ 연습용 예시는 업무일지로 만들 수 없습니다.", ephemeral=private)
             return
@@ -3464,7 +3499,7 @@ class CheckSelect(discord.ui.Select):
             discord.SelectOption(
                 label=check.violation, value=f"{key}:{index}", description=check.hazard, emoji=WORKS[key].emoji
             )
-            for key in works[:MAX_WORKS] for index, check in enumerate(WORKS[key].checks)
+            for key in works[:MAX_WORKS] for index, check in enumerate(WORKS[key].checks) if not check.banned
         ])
         self.bot = bot
 
@@ -3497,7 +3532,9 @@ class FindView(discord.ui.LayoutView):
         if works:
             children.append(line())
             for key in works:
-                lines = [f"{i}. {check.look} **({check.hazard})**" for i, check in enumerate(WORKS[key].checks, 1)]
+                lines = [f"{i}. {check.look} **({check.hazard})**" for i, check in enumerate(open_checks(key), 1)]
+                if key == "gear" and any(map(is_gear, bot.safety.day_entries(user_id, today_kst().strftime("%Y-%m-%d")))):
+                    lines.append("⚠️ **오늘 보호구 1건을 이미 썼습니다.** 더 쓸 수 없습니다.")
                 children.append(text(f"### {WORKS[key].emoji} {WORKS[key].name}\n" + "\n".join(lines)))
             children.append(row(CheckSelect(bot, list(works))))
         children += [
@@ -3523,6 +3560,7 @@ HAZARD_REASONS = {
     "베임": "스치기만 해도 깊게 베일 수 있습니다.",
     "찔림": "눈이나 얼굴 높이에 있으면 특히 위험합니다.",
     "감전": "물기나 금속에 닿으면 전류가 몸으로 흐릅니다.",
+    "비래": "튀는 파편은 피할 새도 없이 눈에 들어갑니다.",
     "화재": "불티 하나로도 불이 번질 수 있습니다.",
     "폭발": "새어 나온 가스가 불티를 만나면 터질 수 있습니다.",
     "이상온도 접촉": "겉보기로는 뜨거운지 알기 어려워 화상을 입습니다.",
@@ -3563,7 +3601,7 @@ class PracticeView(discord.ui.LayoutView):
 
     def __init__(self, work: str | None = None):
         super().__init__(timeout=600)
-        checks = [check for key in ([work] if work else WORKS) for check in WORKS[key].checks]
+        checks = [check for key in ([work] if work else WORKS) for check in open_checks(key)]
         text, line = discord.ui.TextDisplay, discord.ui.Separator
         title = f" · {WORKS[work].emoji} {WORKS[work].name}" if work else ""
         children = [text(f"# 🎓 연습 모드{title}\n지어낸 예시입니다. 업무일지와 건수에 **들어가지 않습니다.**")]
@@ -3627,6 +3665,11 @@ class JournalDayView(discord.ui.LayoutView):
         if len(rows) > len(kept):
             pairs = ", ".join(f"{r['number']}번(={r['duplicate_of']}번)" for r in rows if r["duplicate_of"] is not None)
             footer.append(f"-# ♻️ 중복 제외: {pairs}"[:300])
+        if banned := [(row["number"], found) for row in kept if (found := forbidden_in(f"{row['title']}\n{entry_text(row)}"))]:
+            footer.append("⛔ **적으면 안 되는 내용** · " + ", ".join(f"{n}번({'·'.join(found)})" for n, found in banned)[:300])
+        gear = [f"{row['number']}번" for row in kept if is_gear(row)]
+        if len(gear) > 1:
+            footer.append(f"⚠️ 보호구가 {len(gear)}건입니다({', '.join(gear)}). 하루 1건만 됩니다.")
         if main and any(row["draft"] for row in kept if row["kind"] == MAIN_KIND):
             footer.append("-# ⚠ 초안은 실제로 한 조치인지 확인한 뒤 쓰세요.")
         children.append(discord.ui.Separator())
