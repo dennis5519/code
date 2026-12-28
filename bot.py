@@ -24,7 +24,7 @@ from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
     search_words, send_chunks,
 )
-from safety_zone import answer_zone  # noqa: E402
+from safety_zone import answer_zone, zone_command  # noqa: E402
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -1789,6 +1789,17 @@ async def journal_command(interaction: discord.Interaction):
     await open_journal(bot, interaction)
 
 
+@bot.tree.command(name="그레이존", description="그 번호가 정상 작업인지 시트에서 찾습니다.")
+@discord.app_commands.describe(numbers="예: 72 또는 72 222", day="예: 12/28 (비우면 오늘)")
+@discord.app_commands.rename(numbers="번호", day="날짜")
+async def zone_lookup(
+    interaction: discord.Interaction,
+    numbers: discord.app_commands.Range[str, 1, 60],
+    day: discord.app_commands.Range[str, 1, 20] = "",
+):
+    await zone_command(bot, interaction, numbers, day)
+
+
 @bot.tree.command(name="코드알림", description="셔플 코드 알림 기능 전체를 켜거나 끕니다. 저장된 기록은 유지됩니다.")
 @discord.app_commands.describe(enabled="True는 켜기, False는 끄기")
 @discord.app_commands.rename(enabled="켜기")
@@ -1808,7 +1819,8 @@ async def help_command(interaction: discord.Interaction):
         await interaction.response.send_message(
             "**업무일지 도우미 명령어**\n"
             "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
-            "`/업무일지` 날짜별 업무일지 보기와 복사",
+            "`/업무일지` 날짜별 업무일지 보기와 복사\n"
+            "`/그레이존 번호:72` 그 번호가 정상 작업인지 확인",
             ephemeral=True,
         )
         return
@@ -1824,6 +1836,7 @@ async def help_command(interaction: discord.Interaction):
         "`/코드등록` 링크로 올라온 글의 코드를 직접 입력해 전송\n"
         "`/안전일지` 안전감시단 도우미 사용법 (봇에게 DM으로 메모 전송)\n"
         "`/업무일지` 날짜별 업무일지 보기와 복사\n"
+        "`/그레이존 번호:72` 그 번호가 정상 작업인지 확인\n"
         "`/일시정지` / `/재개` 코드 드랍 제어\n"
         "`/코드알림` 코드 알림 기능 전체 켜기/끄기\n"
         "`/테스트` 코드 패널 미리보기 (나에게만 표시)",

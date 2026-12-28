@@ -66,7 +66,7 @@ def roster_rows(lines: list[str]) -> list[tuple[int, str, int, bool]]:
 
 def zone_query(text: str, today: date) -> ZoneQuery | None:
     """Understand "12/28 222", "그레이존 222 199" or a pasted roster. Anything else is a normal memo."""
-    text = text.strip()
+    text = text.strip().removeprefix("/")  # 명령어를 고르지 않고 글로 보낸 "/그레이존 12/28 72"
     lines = text.splitlines()
     if rows := roster_rows(lines):
         others = [line for at, line in enumerate(lines) if at not in {row[0] for row in rows}]
@@ -229,6 +229,38 @@ class RosterView(discord.ui.View):
                 pass
 
 
+async def look_up(bot, query: ZoneQuery) -> dict:
+    safety = bot.safety
+    if not safety.zone_sheet():
+        await bot.restore_members()  # 재시작 뒤에는 시트 주소가 관리자의 보관 파일에만 있다.
+    sheet = safety.zone_sheet()
+    if not sheet:
+        raise SafetyError("등록된 그레이존 시트가 없습니다. 관리자가 구글 시트 링크를 봇에게 DM으로 보내면 등록됩니다.")
+    return await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
+
+
+async def zone_command(bot, interaction: discord.Interaction, numbers: str, day: str) -> None:
+    """`/그레이존`. The answer is shown only to the person who asked."""
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    if not bot.can_use_safety(interaction.user.id):
+        await bot.restore_members()
+    if not bot.can_use_safety(interaction.user.id):
+        await interaction.followup.send("사용 권한이 없습니다. 관리자에게 문의해 주세요.", ephemeral=True)
+        return
+    try:
+        query = zone_query(f"그레이존 {day} {numbers}", today_kst().date())
+        if not query:
+            raise SafetyError("번호를 읽지 못했습니다. 번호는 `72` 또는 `72 222`, 날짜는 `12/28`처럼 적어 주세요.")
+        texts = zone_text(query, await look_up(bot, query))
+    except SafetyError as error:
+        texts = [f"⚠️ {error}"]
+    except Exception:
+        log.exception("그레이존 조회 실패")
+        texts = ["⚠️ 처리 중 오류가 났습니다. 다시 보내 주세요."]
+    for text in texts:
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def answer_zone(bot, message: discord.Message) -> bool:
     """Handle a sheet link or a grayzone question. False means it is a normal memo."""
     if message.attachments:
@@ -250,13 +282,8 @@ async def answer_zone(bot, message: discord.Message) -> bool:
             "-# 대원들도 같이 쓸 수 있습니다."
         )
         return True
-    if not safety.zone_sheet():
-        await bot.restore_members()  # 재시작 뒤에는 시트 주소가 관리자의 보관 파일에만 있다.
-    sheet = safety.zone_sheet()
-    if not sheet:
-        raise SafetyError("등록된 그레이존 시트가 없습니다. 관리자가 구글 시트 링크를 여기로 보내면 등록됩니다.")
     async with message.channel.typing():
-        result = await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
+        result = await look_up(bot, query)
     for text in zone_text(query, result):
         await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
     if not query.lines:

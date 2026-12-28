@@ -20,7 +20,7 @@ UI 문구, 로그, 문서는 한국어. 설치법은 README.md 참고. README에
 - UI: `CodePanelView`(현재 패널), `CopyCodeButton`(DynamicItem), `PreferenceView`, `RecordPager`.
   `CodeView`는 예전 메시지의 버튼 호환용. `CodeDMView`는 DM 카드, `PreferenceModal`은 설정 팝업.
 - `ShuffleBot`: 폴링, catch-up, 전송, DM 워커 3개.
-- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 14개(`/안전일지`, `/업무일지` 외에는 관리자 전용). 패널 버튼은 누구나 사용.
+- 파일 하단: 전역 `bot` 인스턴스와 슬래시 명령어 15개(`/안전일지`, `/업무일지`, `/그레이존` 외에는 관리자 전용). 패널 버튼은 누구나 사용.
 
 ## 동작 흐름
 

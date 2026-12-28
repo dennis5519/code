@@ -108,6 +108,7 @@ class SlashCommandTests(unittest.IsolatedAsyncioTestCase):
                 "코드등록",
                 "안전일지",
                 "업무일지",
+                "그레이존",
                 "코드알림",
                 "일시정지",
                 "재개",

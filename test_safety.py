@@ -2001,7 +2001,7 @@ class GrayZoneTests(ProgressBase):
     def test_questions_and_memos_are_told_apart(self):
         for text, numbers in (
             ("12/28 222", [222]), ("12월 28일 222번 정상작업인지 확인해줘".replace("확인해줘", "알려줘"), [222]), ("오늘 222번", [222]),
-            ("그레이존 222, 199", [222, 199]), ("12/28 72", [72]), ("12/28  72번 43번", [72, 43]), ("오늘 7번", [7]), ("그레이존 12/28일 94번", [94]),
+            ("그레이존 222, 199", [222, 199]), ("12/28 72", [72]), ("/그레이존 12/28 72", [72]), ("12/28  72번 43번", [72, 43]), ("오늘 7번", [7]), ("그레이존 12/28일 94번", [94]),
         ):
             query = safety_zone.zone_query(text, self.DAY)
             self.assertEqual((query.day, query.numbers), (self.DAY, numbers), text)
@@ -2079,6 +2079,35 @@ class GrayZoneTests(ProgressBase):
         self.assertEqual(self.assistant.zone_sheet(), "")
         self.assistant.import_user(1, backup, own_file=True, admin=True)
         self.assertEqual(self.assistant.zone_sheet(), "a" * 30)
+
+    async def test_slash_command(self):
+        data = self.book({"현황": [["번호", "12/27", "12/28"], [72, "정상", "중지"], [222, "중지", "정상"]]})
+
+        async def handler(request):
+            return web.Response(body=data)
+
+        client = await self.client(handler)
+        client.can_use_safety = lambda user_id: True
+
+        async def ask(numbers, day=""):
+            interaction = make_interaction(self.assistant)
+            with patch("safety_zone.today_kst", return_value=self.at(28)):
+                await safety_zone.zone_command(client, interaction, numbers, day)
+            interaction.response.defer.assert_awaited_once()
+            self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+            return interaction.followup.send.await_args.args[0]
+
+        self.assertIn("등록된 그레이존 시트가 없습니다", await ask("72"))
+        self.assistant.set_zone_sheet("a" * 30)
+        self.assertIn("**72번**　⛔", await ask("72"))
+        self.assertIn("**72번**　✅", await ask("72번", "12/27"))
+        self.assertIn("12/27", await ask("12/27 72"))  # 번호 칸에 날짜까지 적어도 된다.
+        both = await ask("72, 222", "오늘")
+        self.assertIn("**222번**　✅", both)
+        self.assertIn("번호를 읽지 못했습니다", await ask("대차 보양"))
+        client.can_use_safety = lambda user_id: False
+        self.assertIn("사용 권한이 없습니다", await ask("72"))
+        self.assertIsNotNone(discord_bot.tree.get_command("그레이존"))
 
     async def test_sheet_errors_are_explained(self):
         replies = [web.Response(status=403), web.Response(status=500), web.Response(text="<html>"), web.Response(body=b"PK broken")]
