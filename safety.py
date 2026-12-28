@@ -77,7 +77,8 @@ HAZARD_TYPES = (
 FORBIDDEN_TOPICS = {
     "샵장": r"샵장|샾장", "정리정돈": r"정리정돈", "체크리스트": r"체크리스트", "SOP": r"SOP", "실명제": r"실명제",
     "스프링쿨러": r"스프링[쿨클]러", "대차 손잡이": r"(?:대차|카트|운반구)[^.|\n]{0,15}손잡이|손잡이[^.|\n]{0,10}(?:대차|카트|운반구)",
-    "GHS": r"GHS", "TBM": r"TBM",
+    "GHS": r"GHS|(?:화학|약품|유기용제|용기)[^.|\n]{0,12}경고표지", "TBM": r"TBM",
+    "공사관리자 직무": r"공정관리|공정률|공정표|작업지시|공사진행",
 }
 
 
@@ -287,7 +288,7 @@ DAILY_THEMES = (
         ("끼임", "회전체와 구동부에 방호덮개가 있는지"),
         ("베임", "덕트와 판넬의 날카로운 단면이 보양돼 있는지"),
         ("찔림", "돌출된 볼트와 철선 끝에 보호캡이 있는지"),
-        ("화학물질 누출", "화학물질 용기에 이름과 경고표지가 있는지"),
+        ("화학물질 누출", "화학물질 용기 아래에 누출 받침이 있는지"),
         ("산소결핍", "밀폐공간 입구에 출입금지와 측정 표시가 있는지"),
         ("이상온도 접촉", "뜨거운 배관에 단열이나 접촉주의 표시가 있는지"),
     )),
@@ -912,9 +913,33 @@ def copy_parts(content: str) -> list[str]:
     return parts or [content]
 
 
+def drop_forbidden(text: str) -> str:
+    """Turn an entry about a forbidden topic into "일지 작성 불가", so it is neither saved nor counted.
+
+    The KakaoTalk form below it stays, because the topics are forbidden only in the log.
+    """
+    blocks = re.split(r"(?m)^(?=■)", text)
+    for at, block in enumerate(blocks):
+        entry = next(iter(parse_entries(block).values()), None)
+        found = forbidden_in("\n".join((entry["title"], entry["inspection"], entry["action"]))) if entry else []
+        if not found:
+            continue
+        lines, in_code, told = [], False, False
+        for line in block.splitlines(keepends=True):
+            in_code ^= line.lstrip().startswith("```")
+            if not in_code and re.match(r"(?:점검내용|재해유형|협력사명|조치결과)[^:\n]*:", line):
+                if not told:
+                    lines.append(f"일지 작성 불가: {', '.join(found)} 내용은 일지에 쓸 수 없습니다.\n")
+                told = True
+                continue
+            lines.append(line)
+        blocks[at] = "".join(lines)
+    return "".join(blocks)
+
+
 def review_output(text: str) -> str:
     """Enforce by code the rules that must never slip through, whatever the model wrote."""
-    text = fix_endings(PHONE_RE.sub("[전화번호 삭제]", text))
+    text = drop_forbidden(fix_endings(PHONE_RE.sub("[전화번호 삭제]", text)))
     warnings = []
     number = "?"
     for line in text.splitlines():
@@ -2369,6 +2394,11 @@ class EntryEditModal(discord.ui.Modal):
                 "hazard": (self.hazard.values or [self.row["hazard"]])[0], "contractor": clean(self.contractor),
                 "action": action, "draft": 0, "improved": int(bool(IMPROVED_RE.search(action))),
             }
+            if banned := forbidden_in("\n".join((entry["title"], entry["inspection"], action))):
+                await interaction.followup.send(
+                    f"⛔ 저장하지 않았습니다. {', '.join(banned)} 내용은 일지에 쓸 수 없습니다.", ephemeral=True
+                )
+                return
         async with safety.lock(user_id):
             if safety.entry(user_id, day, number) is None:
                 await interaction.followup.send("이미 삭제된 건입니다.", ephemeral=True)

@@ -95,10 +95,12 @@ class FormattingTests(unittest.TestCase):
         for number in ("010-1234-5678", "01012345678", "+82 10 1234 5678"):
             self.assertNotIn("5678", review_output(f"확인자 : 김OO {number}"))
         self.assertIn("1612345678", review_output("장비번호 1612345678"))
-        bad = ENTRY.replace("재해유형: 충돌", "재해유형: 넘어짐").replace("지도 및 조언", "정리정돈 지도 및 조언")
+        bad = ENTRY.replace("재해유형: 충돌", "재해유형: 넘어짐")
         reviewed = review_output(bad)
         self.assertIn("1번 재해유형 '넘어짐'", reviewed)
-        self.assertIn("정리정돈", reviewed.split("자동 검사")[1])
+        reviewed = review_output(ENTRY.replace("지도 및 조언", "정리정돈 지도 및 조언"))
+        self.assertIn("일지 작성 불가: 정리정돈", reviewed)
+        self.assertIsNone(safety.parse_entries(reviewed)[1])
         self.assertNotIn("자동 검사", review_output("[부적합 현황공유] 1226-안전 12\n3. 위치 : P4L 7F F/56"))
 
 
@@ -670,6 +672,11 @@ class WorkflowTests(ProgressBase):
             self.assertNotIn("5678", row["inspection"])
             # 오늘 건은 AI도 고친 내용을 알게 된다.
             self.assertIn("8F", self.assistant.history(1, "2026-12-21")[-1]["content"])
+
+            modal.inspection._value = "8F 스프링쿨러 커버 미설치 확인"
+            await modal.on_submit(interaction)
+            self.assertIn("저장하지 않았습니다. 스프링쿨러", interaction.followup.send.await_args.args[0])
+            self.assertEqual(self.assistant.entry(1, "2026-12-21", 1)["inspection"], row["inspection"])
 
             modal.inspection._value = " "
             await modal.on_submit(interaction)
@@ -1956,17 +1963,34 @@ class ForbiddenTests(ProgressBase):
         ):
             self.assertEqual(safety.forbidden_in(text), names, text)
         text = ENTRY.replace("7F 충돌", "7F 대차 손잡이 탈락으로 인한 충돌")
-        self.assertIn("금지어가 있습니다: 대차 손잡이", review_output(text))
+        self.assertIn("일지 작성 불가: 대차 손잡이 내용", review_output(text))
+        for text in ("공정 관리 미흡", "작업지시 불이행", "공사 진행사항 확인", "화학물질 용기 경고표지 미부착"):
+            self.assertTrue(safety.forbidden_in(text), text)
+        for key in safety.WORKS:
+            for check in safety.open_checks(key):
+                self.assertEqual(safety.forbidden_in(f"{check.violation}\n{check.method}"), [], check.violation)
+
+    async def test_forbidden_entries_are_not_saved_or_counted(self):
+        bad = ENTRY.replace("1번", "2번").replace("대차 보양", "커버").replace("7F 충돌", "8F 스프링쿨러 커버 미설치로 인한 충돌")
+        chunks = await self.send(self.at(28), f"{ENTRY}\n\n{FORM}\n\n{bad}\n\n{FORM}\n\n📋 현장 부적합 2/3건")
+        text = "\n".join(chunks)
+        self.assertIn("일지 작성 불가: 스프링쿨러", text)
+        self.assertNotIn("8F 스프링쿨러", text)
+        self.assertIn("오늘 1/3건", text)
+        self.assertEqual(text.count("[부적합 현황공유]"), 2)  # 카톡 양식은 남는다.
+        self.assertEqual([row["number"] for row in self.assistant.day_entries(1, "2026-12-28")], [1])
         self.assertIsNone(safety.get_check("chem:0"))  # GHS 항목. 옛 메뉴의 다른 번호는 그대로다.
         self.assertEqual(safety.get_check("chem:1").violation, "화학물질 용기 뚜껑 개방 방치")
 
     async def test_journal_warns_about_saved_ones(self):
         gear = "안전모 턱끈 미체결로 인한 낙하 위험 확인"
-        await self.send(self.at(28), "\n\n".join((
-            ENTRY.replace("7F 충돌", "7F 스프링쿨러 커버 미설치로 인한 충돌"),
-            ENTRY.replace("1번", "2번").replace("7F 충돌 위험 확인", f"8F {gear}"),
-            ENTRY.replace("1번", "3번").replace("7F 충돌 위험 확인", f"9F {gear}"),
-        )))
+        # 금지 목록이 생기기 전에 저장한 일지
+        with patch("safety.drop_forbidden", lambda text: text):
+            await self.send(self.at(28), "\n\n".join((
+                ENTRY.replace("7F 충돌", "7F 스프링쿨러 커버 미설치로 인한 충돌"),
+                ENTRY.replace("1번", "2번").replace("7F 충돌 위험 확인", f"8F {gear}"),
+                ENTRY.replace("1번", "3번").replace("7F 충돌 위험 확인", f"9F {gear}"),
+            )))
         client = SimpleNamespace(safety=self.assistant)
         shown = str(JournalDayView(client, 1, "2026-12-28").to_components())
         self.assertIn("적으면 안 되는 내용** · 1번(스프링쿨러)", shown)
