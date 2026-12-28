@@ -996,7 +996,7 @@ class OtherKindTests(ProgressBase):
         view = JournalDayView(client, 1, "2026-12-21")
         self.assertTrue(view.to_components())
         actions = {i.action for i in view.walk_children() if isinstance(i, JournalButton)}
-        self.assertEqual(actions, {"pdf", "list", "delete", "other"})
+        self.assertEqual(actions, {"pdf", "list", "delete", "other", "short"})
         long = "가" * 400
         many = "\n\n".join(
             ENTRY.replace("1번", f"{n}번").replace("7F", f"{n}F {long}").replace("현장 부적합 사항", kind)
@@ -1920,6 +1920,57 @@ ROSTER = """■P4L - 사내
 라마바 199(그레이존)
 오전 작업완료 (정상작업진행)
 한사람 222(그레이존,천장속"""
+
+
+class ShortTextTests(ProgressBase):
+    LONG = ENTRY.replace("7F 충돌 위험 확인", "P4L 7F F56열 대차 모서리 보양 탈락으로 인한 충돌 위험 확인").replace(
+        "지도 및 조언", "관리자에게 모서리 보양을 다시 설치하도록 지도 및 조언")
+
+    async def test_short_text_keeps_the_facts(self):
+        second = self.LONG.replace("1번", "2번").replace("F56열", "F60열")
+        third = self.LONG.replace("1번", "3번").replace("F56열", "F70열 2개소")
+        await self.send(self.at(28), f"{self.LONG}\n\n{second}\n\n{third}")
+        before = [tuple(row) for row in self.assistant.day_entries(1, "2026-12-28")]
+        self.assistant.call = AsyncMock(return_value=(
+            "1|P4L 7F F56열 대차 보양 탈락|보양 재설치 지도 및 조언\n2|P4L 8F 대차 보양 탈락 확인|재설치 지도 및 조언\n"
+            "3|P4L 7F F70열 대차 보양 탈락 확인|보양 재설치"
+        ))
+        with patch("safety.today_kst", return_value=self.at(28)), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}):
+            text = "\n".join(await self.assistant.shorten(1, "2026-12-28"))
+            self.assertIn("> 점검내용: P4L 7F F56열 대차 보양 탈락 확인\n> 재해유형: 충돌\n> 협력사명: OO이엔지\n> 조치결과: 보양 재설치 지도 및 조언", text)
+            # 없던 층이 생긴 2번은 버리고 원래 문구를 쓴다.
+            self.assertNotIn("8F", text)
+            self.assertIn("줄이지 못해 원래 문구입니다\n> 점검내용: P4L 7F F60열 대차 모서리", text)
+            self.assertIn("뺀 숫자: 2", text)
+            sent = self.assistant.call.await_args.args[2][0]["content"]
+            self.assertNotIn("OO이엔지", sent)
+            await self.assistant.shorten(1, "2026-12-28")
+            self.assertEqual(self.assistant.call.await_args.args[2][0]["content"].splitlines()[0][:2], "2|")
+            with self.assertRaisesRegex(SafetyError, "저장된 업무일지가 없습니다"):
+                await self.assistant.shorten(1, "2026-12-01")
+        self.assertEqual([tuple(row) for row in self.assistant.day_entries(1, "2026-12-28")], before)
+
+        view = JournalDayView(SimpleNamespace(safety=self.assistant), 1, "2026-12-28")
+        self.assertIn("safety:v1:journal:short:2026-12-28", str(view.to_components()))
+        interaction = make_interaction(self.assistant)
+        self.assistant.shorten = AsyncMock(side_effect=SafetyError("몰렸습니다"))
+        await JournalButton("short", "2026-12-28").callback(interaction)
+        self.assertIn("몰렸습니다", interaction.followup.send.await_args.args[0])
+
+    def test_changed_meaning_is_refused(self):
+        row = {"inspection": "7F 대차 스토퍼 미체결로 인한 충돌 위험 확인", "action": "스토퍼 체결하도록 지도 및 조언"}
+        self.assertEqual(safety.check_short(row, "7F 대차 스토퍼 미체결", "체결"), ("7F 대차 스토퍼 미체결 확인", "체결, 지도 및 조언"))
+        for inspection, action in (("9F 스토퍼 미체결", "체결"), ("7F 대차 스토퍼 체결", "체결"), ("7F 스토퍼", "개선 상태 확인 및 지도 및 조언"), ("", "체결"),
+                                   ("7F 샵장 미체결", "체결"), ("7F [확인 필요]", "체결")):
+            self.assertIsNone(safety.check_short(row, inspection, action), inspection)
+
+    def test_words_that_ask_for_it(self):
+        now = self.at(28)
+        for text, day in (("짧게", "2026-12-28"), ("12/27 짧게", "2026-12-27"), ("오늘 일지 짧게", "2026-12-28"), ("수기", "2026-12-28"),
+                          ("12/27 업무일지 요약해줘", "2026-12-27"), ("어제 수기용", "2026-12-27")):
+            self.assertEqual(safety.requested_short(text, now), day, text)
+        for text in ("1번 짧게", "1번 짧게 해줘", "7F 대차 보양 터짐", "12/27 일지", "문구 짧게", "13/45 짧게"):
+            self.assertIsNone(safety.requested_short(text, now), text)
 
 
 class GrayZoneTests(ProgressBase):

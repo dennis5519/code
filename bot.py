@@ -22,6 +22,7 @@ from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     ScanGoneView, ScanView,
     JournalButton, JournalDayView, JournalMenuButton, JournalRestoreView, JournalView, SafetyAssistant, SafetyError,
     SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
+    requested_short,
     search_words, send_chunks,
 )
 from safety_zone import answer_zone, zone_command  # noqa: E402
@@ -1713,6 +1714,13 @@ class ShuffleBot(commands.Bot):
             return
         try:
             if await answer_zone(self, message):
+                return
+            short = None if message.attachments else requested_short(message.content, datetime.now(KST))
+            if short:
+                async with message.channel.typing():
+                    parts = await self.safety.shorten(message.author.id, short)
+                for part in parts:
+                    await message.channel.send(part, allowed_mentions=discord.AllowedMentions.none())
                 return
             async with message.channel.typing():
                 files = any(item.filename.lower().endswith(".txt") for item in message.attachments)
