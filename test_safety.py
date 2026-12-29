@@ -110,6 +110,15 @@ class FixedEndingTests(unittest.TestCase):
             self.assertEqual(safety.fix_inspection(text), "충돌 위험 확인", text)
         self.assertEqual(safety.fix_inspection(""), "")
 
+    def test_prompt_examples_show_concrete_actions(self):
+        style, reason = safety.SYSTEM_PROMPT.split("# 9.")[1].split("# 10.")[0], safety.SYSTEM_PROMPT.split("# 14.")[1]
+        good = re.findall(r"조치결과: (.*)", style) + re.findall(r"좋음: (.*)", reason)
+        self.assertEqual(len(good), 6)
+        for action in good:
+            self.assertEqual(safety.fix_action(action), action)
+            self.assertTrue(action.endswith("도록 지도 및 조언"), action)
+            self.assertNotIn("방법", action)
+
     def test_action_always_ends_with_guidance(self):
         base = "관리자에게 스토퍼 체결 방법에 대해"
         for ending in ("지도 및 조언", "지도·조언 실시", "지도 및 조언 실시함.", "지도", "조언 및 지도 완료", "지도/조언을 했음", ""):
@@ -1049,7 +1058,12 @@ class FindTests(ProgressBase):
                     entry = safety.parse_entries(answer)[1]
                     self.assertEqual(entry["kind"], "현장 부적합")
                     self.assertTrue(entry["inspection"].endswith("위험 확인"))
-                    self.assertTrue(entry["action"].endswith("방법에 대해 지도 및 조언"))
+                    self.assertRegex(entry["action"], r"위험이 있어 .+도록 지도 및 조언$")
+                    self.assertNotIn("방법", entry["action"])
+                    second = safety.write_entry(2, "2026-12-21", check, "P4L 7F", "CHENC", "manager")
+                    self.assertEqual(review_output(second), second)
+                    self.assertIn("위험성을 설명하고", safety.parse_entries(second)[2]["action"])
+                    self.assertLessEqual(len(entry["action"]), 90)
                     self.assertEqual(
                         set(missing_fields(copy_parts(split_reply(answer)[1])[0])), set(safety.FORM_FIELDS)
                     )
@@ -1071,8 +1085,8 @@ class FindTests(ProgressBase):
         )
         self.assertIn("**점검내용**: P4L 7F F/56열 보관함 스토퍼 4EA 미체결로 인한 전도 위험 확인", sent[0])
         self.assertIn(
-            "**조치결과**: 개선 상태 확인 및 CHENC 관리자에게 보관함 스토퍼 4EA 미체결에 따른 전도 위험성 및 "
-            "스토퍼 체결 방법에 대해 지도 및 조언", sent[0],
+            "**조치결과**: 개선 상태 확인 및 CHENC 관리자에게 보관함 스토퍼 4EA 미체결에 따른 전도 위험이 있어 "
+            "스토퍼를 모두 체결한 뒤 보관하도록 지도 및 조언", sent[0],
         )
         self.assertIn("- 삼성물산 : 김하나", sent[1])
         self.assertIn("1221-안전", sent[1])
