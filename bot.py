@@ -1798,11 +1798,11 @@ async def journal_command(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="그레이존", description="그 번호가 정상 작업인지 시트에서 찾습니다.")
-@discord.app_commands.describe(numbers="예: 72 또는 72 222", day="예: 12/28 (비우면 오늘)")
+@discord.app_commands.describe(numbers="예: 72 199 222 또는 72~80 (50개까지)", day="예: 12/28 (비우면 오늘)")
 @discord.app_commands.rename(numbers="번호", day="날짜")
 async def zone_lookup(
     interaction: discord.Interaction,
-    numbers: discord.app_commands.Range[str, 1, 60],
+    numbers: discord.app_commands.Range[str, 1, 400],
     day: discord.app_commands.Range[str, 1, 20] = "",
 ):
     await zone_command(bot, interaction, numbers, day)

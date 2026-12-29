@@ -2241,8 +2241,8 @@ class GrayZoneTests(ProgressBase):
             safety_zone.zone_query(line, self.DAY)
             safety_zone.zone_query(line + "그레이존", self.DAY)
         self.assertLess(time.monotonic() - started, 1)
-        with self.assertRaisesRegex(SafetyError, "30개까지"):
-            safety_zone.zone_query("그레이존 " + " ".join(map(str, range(100, 131))), self.DAY)
+        with self.assertRaisesRegex(SafetyError, "50개까지"):
+            safety_zone.zone_query("그레이존 " + " ".join(map(str, range(100, 151))), self.DAY)
 
     def test_the_day_is_never_guessed_wrong(self):
         for text in ("그레이존 12.27 72", "그레이존 12-27 72", "그레이존 1227 72", "12/27 72", "12월27일 72번", "어제 72"):
@@ -2262,6 +2262,45 @@ class GrayZoneTests(ProgressBase):
                      "어제 7F 대차 보양 터짐", "그레이존 222 앞 자재 방치"):
             self.assertIsNone(safety_zone.zone_query(text, self.DAY), text)
         self.assertEqual(safety_zone.zone_query("12/31 222", date(2027, 1, 2)).day, date(2026, 12, 31))
+
+    def test_many_numbers_at_once(self):
+        for text, numbers in (
+            ("12/28\n72\n199번\n222\n213\n214", [72, 199, 222, 213, 214]), ("12/28 72~75", [72, 73, 74, 75]),
+            ("12/28 72번 ~ 74번, 222", [72, 73, 74, 222]), ("그레이존 1228 72~73", [72, 73]), ("12/28 72 72 71~73", [72, 71, 73]),
+            ("12/28\n1. 72\n2. 222\n3. 199", [72, 222, 199]), ("오늘\n1) 72\n2) 22", [72, 22]),
+            ("12/28 " + " ".join(map(str, range(100, 150))), list(range(100, 150))),
+        ):
+            query = safety_zone.zone_query(text, self.DAY)
+            self.assertEqual((query.day, query.numbers), (self.DAY, numbers), text)
+        for text in ("12/28 1~3층 자재 방치", "12/28\n7F 대차\n8F 덮개\n9F 전선\n72", "오늘 1~3번 완료", "12/28 72~", "12/28 1~20000"):
+            if text == "12/28 72~":
+                self.assertEqual(safety_zone.zone_query(text, self.DAY).numbers, [72])
+            else:
+                self.assertIsNone(safety_zone.zone_query(text, self.DAY), text)
+        for text, problem in (("12/28 100~400", "50개까지"), ("12/28 80~72", "거꾸로")):
+            with self.assertRaisesRegex(SafetyError, problem):
+                safety_zone.zone_query(text, self.DAY)
+
+    def test_many_numbers_start_with_a_summary(self):
+        ok, off = "정상 작업 진행", "전일 작업 취소"
+        found = {"72": [ok], "199": [off], "213": [ok, off], "214": [], "222": [ok]}
+        result = {"tabs": [], "form": True, "found": found, "last": {}}
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [72, 199, 213, 214, 222, 500]), result)
+        self.assertIn("**모두 6개**\n✅ 정상작업진행 **2개** · 72, 222\n⛔ 정상 작업 아님 **1개** · 199\n"
+                      "⚠️ 직접 확인 **1개** · 213\n🔎 답 없음 **2개** · 214, 500\n", text)
+        self.assertLess(text.index("**199번**"), text.index("**72번**"))  # 확인할 것이 먼저 나온다.
+        for number in (72, 199, 213, 214, 222, 500):
+            self.assertIn(f"**{number}번**", text)
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [72]), result)
+        self.assertNotIn("모두", text)
+        # 설문지 모양이 아니면 요약에도 정상이라고 쓰지 않는다.
+        text = "".join(safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [72, 222]), {**result, "form": False}))
+        self.assertNotIn("✅", text)
+        many = {**result, "found": {str(n): [ok + " · 가나다라 · 08:00"] for n in range(100, 150)}}
+        texts = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, list(range(100, 150))), many)
+        self.assertLessEqual(len(texts), 4)
+        self.assertLessEqual(max(map(len, texts)), 2000)
+        self.assertEqual("".join(texts).count("번**　✅"), 50)
 
     def test_roster_is_filled_only_where_the_sheet_says_so(self):
         query = safety_zone.zone_query(ROSTER, self.DAY)
