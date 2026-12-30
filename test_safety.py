@@ -9,6 +9,7 @@ import unittest
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
+from random import Random
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -2345,7 +2346,7 @@ class GrayZoneTests(ProgressBase):
         header = ["타임스탬프", "1) 이름", "2) TBM 넘버", "2-2) 작업 진행/취소여부", "3) 소속"]
         body = [[datetime(2026, 12, *when), name, number, status, team] for when, name, number, status, team in rows]
         data = self.book({"설문지 응답 시트1": [header, *body]})
-        return json.loads(json.dumps(safety_sheet.team_entries(safety_sheet.open_book(data), date(2026, 12, day), safety_zone.TEAM)))
+        return json.loads(json.dumps(safety_sheet.read_team(data, date(2026, 12, day), safety_zone.TEAM)))
 
     def test_missing_entries(self):
         ok, us, them = "정상 작업 진행", "제이케이이앤에스", "가나건설"
@@ -2385,6 +2386,30 @@ class GrayZoneTests(ProgressBase):
         self.assertLessEqual(max(map(len, texts)), 1901)
         for number in range(100, 400):
             self.assertIn(f"**{number}번**", "\n".join(texts))
+
+    def test_fast_and_slow_reading_agree(self):
+        header = ["타임스탬프", "1) 이름", "2) TBM 넘버", "2-2) 작업 진행/취소여부", "3) 소속"]
+        random = Random(7)
+        rows = [[
+            random.choice([datetime(2026, 12, random.randint(20, 29), random.choice([0, 11, 12, 23]), random.choice([0, 59]), random.choice([0, 29, 59]))] * 9
+                          + [None, "2026-12-28 09:00", "미정"]),
+            random.choice(["김가", None, " 이나 "]), random.choice([random.randint(1, 60), "12, 13", "14번", "모름", None, 15.0, "016", True]),
+            random.choice(["정상 작업 진행", "정상  작업 진행", "오전 작업 취소", None, "전일 작업\n취소 (오전/오후 종일)"]),
+            random.choice(["제이케이이앤에스", "가나", None]),
+        ] for _ in range(3000)]
+        rows[100:100] = [[]] * 3
+        data = self.book({"가 응답": [header, *rows[:2000]], "메모": [[], ["아무 글"]], "나 응답": [header, *rows[2000:]]})
+        numbers = list(range(1, 61))
+        for read in (lambda: safety_sheet.read_book(data, self.DAY, numbers), lambda: safety_sheet.read_team(data, self.DAY, safety_zone.TEAM)):
+            fast = read()
+            self.assertTrue(fast.pop("fast"))
+            with patch("safety_sheet.fast_sheets", side_effect=ImportError):  # 호스팅에 설치되지 않은 경우
+                slow = read()
+            self.assertNotIn("fast", slow)
+            self.assertEqual(json.dumps(fast, default=str), json.dumps(slow, default=str))
+        # 시각이 숫자로만 읽히면 빠른 방식을 쓰지 않는다.
+        data = self.book({"응답": [header, [46384.4, "김가", 222, "정상 작업 진행", "가나"]]})
+        self.assertNotIn("fast", safety_sheet.read_book(data, self.DAY, [222]))
 
     def test_verdict_at_the_bottom(self):
         ok, us, night = "정상 작업 진행", "제이케이이앤에스", datetime(2026, 12, 28, 20)

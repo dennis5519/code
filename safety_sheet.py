@@ -211,7 +211,56 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
     )
 
 
-def team_entries(book, target: date, team: str) -> dict:
+class FastSheet:
+    """A tab read with calamine, about ten times faster than openpyxl. Rows and values come out the same way."""
+
+    def __init__(self, sheet):
+        self.sheet, self.title, self.sheet_state = sheet, sheet.name, "visible"
+
+    def iter_rows(self, values_only=True):
+        rows = self.sheet.iter_rows()
+        header = next(rows, None)
+        if header is None:
+            return
+        header = tuple(map(self.plain, header))
+        yield header
+        sent = (form_columns(header) or {}).get("sent")
+        for row in rows:
+            if sent is not None and isinstance(row[sent], (int, float)):
+                raise ValueError  # 시각을 날짜로 읽지 못했다. 날짜가 틀리면 안 되므로 openpyxl로 다시 읽는다.
+            yield tuple(map(self.plain, row))
+
+    @staticmethod
+    def plain(value):
+        """The value as openpyxl gives it: None for an empty cell, and midnight still a datetime."""
+        if value == "":
+            return None
+        return datetime(value.year, value.month, value.day) if type(value) is date else value
+
+
+def fast_sheets(data: bytes) -> list[FastSheet]:
+    from python_calamine import CalamineWorkbook, SheetTypeEnum, SheetVisibleEnum
+
+    book = CalamineWorkbook.from_filelike(io.BytesIO(data))
+    return [
+        FastSheet(book.get_sheet_by_name(sheet.name, load_merged_cells=False)) for sheet in book.sheets_metadata
+        if sheet.visible == SheetVisibleEnum.Visible and sheet.typ == SheetTypeEnum.WorkSheet
+    ]
+
+
+def read_fast(data: bytes, read) -> dict | None:
+    """The result of read(sheets) when the file is a form sheet. None means openpyxl has to read it."""
+    check_unpacked(data)
+    try:
+        result = read(fast_sheets(data))
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # 부품이 없거나 멈추면(Rust panic 포함) 원래 방식으로 읽는다.
+        return None
+    return {**result, "fast": True} if result["form"] else None
+
+
+def team_entries(sheets, target: date, team: str) -> dict:
     """Every row the team sent for the day, and what is needed to guess which numbers it missed.
 
     Names are given only for the team itself. Of other teams only the numbers are kept.
@@ -219,9 +268,7 @@ def team_entries(book, target: date, team: str) -> dict:
     entries, unread, others = [], [], set()
     recent: dict[int, tuple[date, str]] = {}
     form = named = False
-    for sheet in book.worksheets:
-        if sheet.sheet_state != "visible":
-            continue
+    for sheet in sheets:
         rows = sheet.iter_rows(values_only=True)
         columns = form_columns(next(rows, ()))
         if not columns or "team" not in columns:
@@ -273,21 +320,29 @@ def read_tab(sheet, room: int) -> dict:
     return cells
 
 
-def open_book(data: bytes):
-    from openpyxl import load_workbook
-
+def check_unpacked(data: bytes) -> None:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
             raise MemoryError
-    return load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+
+
+def visible_sheets(data: bytes) -> list:
+    from openpyxl import load_workbook
+
+    check_unpacked(data)
+    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    return [sheet for sheet in book.worksheets if sheet.sheet_state == "visible"]
+
+
+def read_team(data: bytes, target: date, team: str) -> dict:
+    return read_fast(data, lambda sheets: team_entries(sheets, target, team)) or team_entries(visible_sheets(data), target, team)
 
 
 def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
-    book = open_book(data)
-    sheets = [sheet for sheet in book.worksheets if sheet.sheet_state == "visible"]
-    days = {sheet.title: tab_date(sheet.title, target.year) for sheet in sheets}
-    today = [sheet for sheet in sheets if days[sheet.title] == target]
-    others = [sheet for sheet in sheets if days[sheet.title] is None]
+    return read_fast(data, lambda sheets: form_answers(sheets, target, numbers)) or read_slow(data, target, numbers)
+
+
+def form_answers(sheets, target: date, numbers: list[int]) -> dict:
     found: dict[int, list[str]] = {}
     last: dict[int, str] = {}
     where: dict[int, list] = {}  # found와 같은 순서의 [탭, 줄 번호]
@@ -301,8 +356,24 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
             for number, lines in result.items():
                 found[number] = found.get(number, []) + lines
                 where.setdefault(number, []).extend([sheet.title, line] for line in places[number])
+    return {
+        "tabs": [sheet.title for sheet in sheets],
+        "found": {str(number): [line[:1000] for line in lines] for number, lines in found.items()},
+        "cut": False, "form": form, "last": last, "where": where,
+    }
+
+
+def read_slow(data: bytes, target: date, numbers: list[int]) -> dict:
+    sheets = visible_sheets(data)
+    answers = form_answers(sheets, target, numbers)
+    if answers["form"]:
+        return answers
+    days = {sheet.title: tab_date(sheet.title, target.year) for sheet in sheets}
+    today = [sheet for sheet in sheets if days[sheet.title] == target]
+    others = [sheet for sheet in sheets if days[sheet.title] is None]
+    found: dict[int, list[str]] = {}
     room, cut = MAX_CELLS, False
-    for group in () if form else (today, others):
+    for group in (today, others):
         for sheet in group:
             if room <= 0:
                 break
@@ -322,9 +393,7 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
         "tabs": [sheet.title for sheet in sheets],
         "found": {str(number): [line[:1000] for line in lines] for number, lines in found.items()},
         "cut": cut or room <= 0,
-        "form": form,
-        "last": last,
-        "where": where,
+        "form": False, "last": {}, "where": {},
     }
 
 
@@ -337,7 +406,7 @@ if __name__ == "__main__":
         pass
     target, sheet_data = date.fromisoformat(sys.argv[1]), sys.stdin.buffer.read()
     if sys.argv[2] == "team":
-        result = team_entries(open_book(sheet_data), target, sys.argv[3])
+        result = read_team(sheet_data, target, sys.argv[3])
     else:
         result = read_book(sheet_data, target, [int(value) for value in sys.argv[2].split(",") if value])
     sys.stdout.write(json.dumps(result))

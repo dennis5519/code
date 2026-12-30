@@ -173,7 +173,7 @@ def is_normal(result: dict, number: int) -> bool | None:
 
 async def download(session: aiohttp.ClientSession, sheet: str) -> bytes:
     url = f"https://docs.google.com/spreadsheets/d/{sheet}/export?format=xlsx"
-    data = bytearray()
+    data, started = bytearray(), time.monotonic()
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as response:
             if response.status in (401, 403, 404, 410) or "accounts.google.com" in str(response.url.host):
@@ -192,6 +192,7 @@ async def download(session: aiohttp.ClientSession, sheet: str) -> bytes:
         raise SafetyError(f"호스팅에서 구글 시트에 연결하지 못했습니다. ({type(error).__name__})") from error
     if not data.startswith(b"PK"):
         raise SafetyError("시트 대신 로그인 화면이 왔습니다. 공유가 **링크가 있는 모든 사용자**인지 확인해 주세요.")
+    log.info("그레이존 시트 받기 %.1f초", time.monotonic() - started)
     return bytes(data)
 
 
@@ -247,6 +248,7 @@ def row_links(sheet: str, tabs: list[str], ids: dict[str, str]) -> dict[str, str
 
 
 async def read_sheet(data: bytes, day: date, numbers: list[int], team: str = "") -> dict:
+    started = time.monotonic()
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).with_name("safety_sheet.py")), day.isoformat(),
         *(("team", team) if team else (",".join(map(str, numbers)),)),
@@ -264,7 +266,11 @@ async def read_sheet(data: bytes, day: date, numbers: list[int], team: str = "")
         if "MemoryError" in reason or process.returncode < 0:
             raise SafetyError("시트가 너무 커서 읽지 못했습니다.")
         raise SafetyError(f"시트를 읽지 못했습니다. ({reason[:40]})")
-    return json.loads(output)
+    result = json.loads(output)
+    log.info(
+        "그레이존 시트 읽기 %.1f초 (%s, %dKB)", time.monotonic() - started, "빠른 방식" if result.get("fast") else "원래 방식", len(data) // 1024
+    )
+    return result
 
 
 def zone_text(query: ZoneQuery, result: dict) -> list[str]:
