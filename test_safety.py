@@ -2222,9 +2222,27 @@ class GrayZoneTests(ProgressBase):
         result = json.loads(json.dumps(safety_sheet.read_book(self.book({"응답": [header, *rows]}), self.DAY, [222, 72])))
         text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [222, 72]), result)
         self.assertNotIn("✅", text)
-        self.assertIn(f"**222번**　⚠️ **답이 서로 다름 · 직접 확인**\n> {off} · 업체99 · 09:00", text)
+        self.assertIn(f"**222번**　⚠️ **답이 서로 다름 · 직접 확인**\n> {off} · 업체99 · 09:00 · 22번째 줄", text)
         self.assertIn("… 외 13개", text)
-        self.assertIn(f"> {off} · 가나 · 07:00\n> {ok} · 가나 · 10:00", text)  # 같은 소속이 답을 바꾼 경우
+        self.assertIn(f"> {off} · 가나 · 07:00 · 23번째 줄\n> {ok} · 가나 · 10:00 · 24번째 줄", text)  # 같은 소속이 답을 바꾼 경우
+
+    def test_different_answers_show_where_they_are(self):
+        header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
+        ok, off = "정상 작업 진행", "오전 작업 취소"
+        first = [header, [datetime(2026, 12, 28, 10), "가", 211, ok, "가나"], [], [datetime(2026, 12, 28, 9), "가", 211, off, "다라"],
+                 [datetime(2026, 12, 28, 9), "가", 72, ok, "다라"]]
+        query = safety_zone.ZoneQuery(self.DAY, [211, 72])
+        result = json.loads(json.dumps(safety_sheet.read_book(self.book({"응답": first}), self.DAY, [211, 72])))
+        text, = safety_zone.zone_text(query, result)
+        self.assertIn(f"> {off} · 다라 · 09:00 · 4번째 줄\n> {ok} · 가나 · 10:00 · 2번째 줄", text)
+        self.assertIn(f"> {ok} · 다라 · 09:00", text)
+        self.assertEqual(text.count("번째 줄"), 2)  # 정상인 번호에는 붙이지 않는다.
+        tabs = {"P4 응답": first[:2], "P3 응답": [header, first[3]]}
+        result = json.loads(json.dumps(safety_sheet.read_book(self.book(tabs), self.DAY, [211])))
+        text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [211]), result)
+        self.assertIn("답이 서로 다름", text)
+        self.assertIn("P3 응답 탭 2번째 줄", text)
+        self.assertIn("P4 응답 탭 2번째 줄", text)
 
     def test_roster_edge_cases(self):
         good = {"tabs": [], "form": True, "found": {str(n): ["정상 작업 진행"] for n in (194, 222)}}

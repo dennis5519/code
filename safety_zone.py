@@ -209,9 +209,16 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
         ]
         if form and len(states) > 1:
             mark = "⚠️ **답이 서로 다름 · 직접 확인**"
+            # 사용자가 시트에서 바로 찾아볼 수 있게 탭과 줄 번호를 붙인다.
+            places = result.get("where", {}).get(str(number), [])
+            if len(places) == len(lines):
+                tabs = len({tab for tab, _ in places}) > 1 or len(result.get("tabs", [])) > 1
+                lines = [
+                    f"{line} · {f'{tab[:20]} 탭 ' if tabs else ''}{at}번째 줄" for line, (tab, at) in zip(lines, places)
+                ]
             # 화면에 다 못 넣을 때 취소 같은 다른 답이 가려지지 않게 앞에 둔다.
             lines = sorted(lines, key=lambda line: line.replace(" ", "").startswith(NORMAL))
-        shown = [f"> {plain(line or '(빈칸)', max(60, room // len(lines)))}" for line in lines[:MAX_SHOWN]]
+        shown = [f"> {plain(line or '(빈칸)', max(100, room // len(lines)))}" for line in lines[:MAX_SHOWN]]
         if len(lines) > MAX_SHOWN:
             shown.append(f"> … 외 {len(lines) - MAX_SHOWN}개")
         group.append((number, f"**{number}번**　{mark}\n" + "\n".join(shown)))

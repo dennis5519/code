@@ -165,8 +165,9 @@ def form_columns(header) -> dict[str, int] | None:
     return columns if {"number", "status"} <= columns.keys() and columns.keys() & {"sent", "day"} else None
 
 
-def search_form(rows, columns: dict[str, int], target: date, numbers: list[int]) -> tuple[dict, dict]:
-    """Every different answer of each team for the day, oldest first, and the last day each number was answered.
+def search_form(rows, columns: dict[str, int], target: date, numbers: list[int]) -> tuple[dict, dict, dict]:
+    """Every different answer of each team for the day, oldest first, the last day each number was answered,
+    and the sheet row of each answer.
 
     Nothing is dropped, so a cancellation can never be hidden by another answer.
     """
@@ -178,7 +179,7 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
         at = columns.get(key)
         return row[at] if at is not None and at < len(row) else None
 
-    for row in rows:
+    for line, row in enumerate(rows, 2):  # 1번 줄은 제목이다.
         value = get(row, "number")
         if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
             hits = wanted & set(map(int, re.findall(r"\d+", value)))  # "213, 214"처럼 한 칸에 여러 번호
@@ -201,10 +202,11 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
                 order = sent if isinstance(sent, datetime) else datetime.min
                 key = (team, site, re.sub(r"\s", "", status))
                 if key not in answers[number] or answers[number][key][0] <= order:
-                    answers[number][key] = (order, " · ".join(part for part in parts if part))
+                    answers[number][key] = (order, " · ".join(part for part in parts if part), line)
     return (
-        {number: [line for _, line in sorted(lines.values())] for number, lines in answers.items()},
+        {number: [text for _, text, _ in sorted(lines.values())] for number, lines in answers.items()},
         {number: show(day) for number, day in last.items()},
+        {number: [line for *_, line in sorted(lines.values())] for number, lines in answers.items()},
     )
 
 
@@ -238,15 +240,17 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
     others = [sheet for sheet in sheets if days[sheet.title] is None]
     found: dict[int, list[str]] = {}
     last: dict[int, str] = {}
+    where: dict[int, list] = {}  # found와 같은 순서의 [탭, 줄 번호]
     form = False
     for sheet in sheets:
         rows = sheet.iter_rows(values_only=True)
         if columns := form_columns(next(rows, ())):
             form = True
-            result, days_seen = search_form(rows, columns, target, numbers)
+            result, days_seen, places = search_form(rows, columns, target, numbers)
             last.update(days_seen)
             for number, lines in result.items():
                 found[number] = found.get(number, []) + lines
+                where.setdefault(number, []).extend([sheet.title, line] for line in places[number])
     room, cut = MAX_CELLS, False
     for group in () if form else (today, others):
         for sheet in group:
@@ -270,6 +274,7 @@ def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
         "cut": cut or room <= 0,
         "form": form,
         "last": last,
+        "where": where,
     }
 
 
