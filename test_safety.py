@@ -2244,6 +2244,57 @@ class GrayZoneTests(ProgressBase):
         self.assertIn("P3 응답 탭 2번째 줄", text)
         self.assertIn("P4 응답 탭 2번째 줄", text)
 
+    async def test_rows_are_linked_only_when_the_tab_is_sure(self):
+        page = (
+            r'items.push({name: "P4 \x27응답\x27", pageUrl: "https:\/\/docs.google.com\/x?gid\x3d11", gid: "11",initialSheet: true});'
+            r'items.push({name: "P3", pageUrl: "https:\/\/docs.google.com\/y", gid: "22",initialSheet: false});'
+        )
+        self.assertEqual(safety_zone.tab_ids(page), {"P4 '응답'": "11", "P3": "22"})
+        self.assertEqual(safety_zone.tab_ids('<li id="sheet-button-7"><a href="#">가 &amp; 나</a></li>'), {"가 & 나": "7"})
+        self.assertEqual(safety_zone.tab_ids("<html>로그인</html>"), {})
+        started = time.monotonic()
+        safety_zone.tab_ids('name: "' * 60000 + 'id="sheet-button-1"' * 20000)
+        self.assertLess(time.monotonic() - started, 3)
+
+        header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
+        ok = [datetime(2026, 12, 28, 10), "가", 211, "정상 작업 진행", "가나"]
+        off = [datetime(2026, 12, 28, 9), "가", 211, "오전 작업 취소", "다라"]
+        tabs, body = {"P4 '응답'": [header, ok], "P3": [header, off]}, page
+
+        async def handler(request):
+            return web.Response(text=body)
+
+        client = await self.client(handler)
+        self.assistant.set_zone_sheet("a" * 30)
+        base = "https://docs.google.com/spreadsheets/d/" + "a" * 30 + "/edit#"
+
+        async def ask(numbers="211"):
+            with patch("safety_zone.download", AsyncMock(return_value=self.book(tabs))):
+                query = safety_zone.zone_query(f"12/28 {numbers}", self.DAY)
+                return safety_zone.zone_text(query, await safety_zone.look_up(client, query))
+
+        text, = await ask()
+        self.assertIn(f"[P3 탭 2번째 줄](<{base}gid=22&range=2:2>)", text)
+        self.assertIn(f"[P4 '응답' 탭 2번째 줄](<{base}gid=11&range=2:2>)", text)
+        body = "모르는 화면"
+        text, = await ask()
+        self.assertNotIn("](<", text)  # 다른 탭을 열 수 있으면 링크를 걸지 않는다.
+        self.assertIn("P3 탭 2번째 줄", text)
+        tabs = {"응답": [header, ok, off]}
+        text, = await ask()
+        self.assertIn(f"[3번째 줄](<{base}range=3:3>)", text)
+        rows = [[*row[:2], number, *row[3:4], f"업체{n}" * 8] for number in range(100, 150) for n in range(9) for row in (ok, off)]
+        tabs = {"응답": [header, *rows]}
+        texts = await ask("100~149")
+        self.assertLessEqual(max(map(len, texts)), 2000)
+        self.assertEqual("".join(texts).count("](<"), 20)
+        tabs = {"가" * 30: [header, *rows], "나": [header]}
+        body = 'name: "' + "가" * 30 + '", gid: "1234567890"'
+        self.assertLessEqual(max(map(len, await ask("100"))), 2000)
+        tabs = {"응답": [header, ok]}
+        with patch("safety_zone.row_links", AsyncMock(side_effect=AssertionError("다른 답이 없으면 찾지 않는다"))):
+            self.assertIn("✅", (await ask())[0])
+
     def test_roster_edge_cases(self):
         good = {"tabs": [], "form": True, "found": {str(n): ["정상 작업 진행"] for n in (194, 222)}}
         good["found"]["199"] = ["전일 작업 취소"]

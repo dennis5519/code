@@ -1,5 +1,6 @@
 """그레이존 번호 조회. AI를 쓰지 않고, 시트 내용과 명단은 저장하지도 로그에 남기지도 않는다."""
 import asyncio
+import html
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ log = logging.getLogger("safety")
 SHEET_SETTING = "grayzone_sheet"
 MAX_SHEET_BYTES = 15 * 1024 * 1024
 MAX_NUMBERS = 50
+MAX_LINKS, SHOWN_LINKS = 20, 5  # 전체와 번호 하나에 거는 링크 수. 메시지가 너무 길어지지 않게
 MAX_SHOWN = 8  # 번호 하나에 보여 줄 답의 수. 판단은 모든 답으로 한다.
 NORMAL = "정상작업진행"
 MORNING, AFTERNOON = f"오전 작업완료({NORMAL})", f"오후 작업완료({NORMAL})"  # 사용자가 정한 양식
@@ -168,6 +170,41 @@ async def download(session: aiohttp.ClientSession, sheet: str) -> bytes:
     return bytes(data)
 
 
+def tab_ids(page: str) -> dict[str, str]:
+    """Tab names and their gid from the sheet's public web page. Empty when the page looks different."""
+    def plain(name: str) -> str:
+        return html.unescape(re.sub(
+            r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.))",
+            lambda match: chr(int(match[1] or match[2], 16)) if match[1] or match[2] else match[3], name,
+        ))
+
+    found = re.findall(r'name:\s*"((?:[^"\\]|\\.){1,100})"[^{}]{0,400}?\bgid:\s*"(\d+)"', page)
+    found += [(name, gid) for gid, name in re.findall(r'id="sheet-button-(\d+)"[^>]*>\s*<a[^>]*>([^<]{1,200})</a>', page)]
+    return {plain(name): gid for name, gid in found}
+
+
+async def row_links(session: aiohttp.ClientSession, sheet: str, result: dict) -> dict[str, str]:
+    """For each tab, the start of a link that opens one of its rows. A tab that isn't sure gets no link."""
+    base = f"https://docs.google.com/spreadsheets/d/{sheet}/edit#"
+    page = bytearray()
+    try:
+        async with session.get(
+            f"https://docs.google.com/spreadsheets/d/{sheet}/htmlview", timeout=aiohttp.ClientTimeout(total=8)
+        ) as response:
+            if response.status == 200:
+                async for part in response.content.iter_chunked(65536):
+                    page += part
+                    if len(page) > 2 * 1024 * 1024:
+                        break
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        log.warning("시트 탭 번호 확인 실패: %s", type(error).__name__)
+    ids = tab_ids(page.decode("utf-8", "replace"))
+    links = {tab: f"{base}gid={ids[tab]}&range=" for tab in result["tabs"] if tab in ids}
+    if not links and len(result["tabs"]) == 1:
+        links = {result["tabs"][0]: f"{base}range="}  # 탭이 하나면 번호가 없어도 그 탭이 열린다.
+    return links
+
+
 async def read_sheet(data: bytes, day: date, numbers: list[int]) -> dict:
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).with_name("safety_sheet.py")), day.isoformat(), ",".join(map(str, numbers)),
@@ -194,6 +231,7 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
         return discord.utils.escape_markdown(value[:limit] + ("…" if len(value) > limit else ""))
 
     blocks, missing = [], []
+    links, linked = result.get("links", {}), 0
     normal, stopped, unsure = [], [], []  # 여러 개를 물었을 때 맨 위에 보여 줄 요약
     form, last = result.get("form", False), result.get("last", {})
     room = max(60, 700 // max(1, len(query.numbers)))
@@ -204,6 +242,7 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
             continue
         states = {line.split(" · ")[0].replace(" ", "") for line in lines}
         group = {True: normal, False: stopped, None: unsure}[is_normal(result, number)]
+        spots = [""] * len(lines)
         mark = {True: f"✅ **{NORMAL}**", False: "⛔ **정상 작업 아님**", None: "❔ **판단 못 함 · 직접 확인**"}[
             is_normal(result, number)
         ]
@@ -213,12 +252,19 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
             places = result.get("where", {}).get(str(number), [])
             if len(places) == len(lines):
                 tabs = len({tab for tab, _ in places}) > 1 or len(result.get("tabs", [])) > 1
-                lines = [
-                    f"{line} · {f'{tab[:20]} 탭 ' if tabs else ''}{at}번째 줄" for line, (tab, at) in zip(lines, places)
-                ]
+                for index, (tab, at) in enumerate(places):
+                    spots[index] = f" · {plain(tab, 20) + ' 탭 ' if tabs else ''}{at}번째 줄"
             # 화면에 다 못 넣을 때 취소 같은 다른 답이 가려지지 않게 앞에 둔다.
-            lines = sorted(lines, key=lambda line: line.replace(" ", "").startswith(NORMAL))
-        shown = [f"> {plain(line or '(빈칸)', max(100, room // len(lines)))}" for line in lines[:MAX_SHOWN]]
+            order = sorted(range(len(lines)), key=lambda index: lines[index].replace(" ", "").startswith(NORMAL))
+            lines, spots = [lines[index] for index in order], [spots[index] for index in order]
+            for index, spot in enumerate(spots[:SHOWN_LINKS]):
+                tab, at = places[order[index]] if spot else ("", 0)
+                if tab in links and linked < MAX_LINKS:
+                    label = spot[3:].replace("[", "(").replace("]", ")")
+                    spots[index] = f" · [{label}](<{links[tab]}{at}:{at}>)"
+                    linked += 1
+        limit = min(500, max(60, room // len(lines)))
+        shown = [f"> {plain(line or '(빈칸)', limit)}{spot}" for line, spot in zip(lines[:MAX_SHOWN], spots)]
         if len(lines) > MAX_SHOWN:
             shown.append(f"> … 외 {len(lines) - MAX_SHOWN}개")
         group.append((number, f"**{number}번**　{mark}\n" + "\n".join(shown)))
@@ -311,7 +357,12 @@ async def look_up(bot, query: ZoneQuery) -> dict:
     sheet = safety.zone_sheet()
     if not sheet:
         raise SafetyError("등록된 그레이존 시트가 없습니다. 관리자가 구글 시트 링크를 봇에게 DM으로 보내면 등록됩니다.")
-    return await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
+    result = await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
+    if result["form"] and any(
+        len({line.split(" · ")[0].replace(" ", "") for line in lines}) > 1 for lines in result["found"].values()
+    ):
+        result["links"] = await row_links(safety.session, sheet, result)
+    return result
 
 
 async def zone_command(bot, interaction: discord.Interaction, numbers: str, day: str) -> None:
