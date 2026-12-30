@@ -8,9 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
+import aiohttp
 import discord
 
 import bot as bot_module
+import startup
 from bot import (
     AdminLinkView,
     BACKFILL_MAX_PAGES,
@@ -836,6 +838,43 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         self.client.fetch_page = AsyncMock(side_effect=ValueError("broken"))
         await self.client.poll.coro(self.client)
         self.assertEqual(self.client.consecutive_failures, 1)
+
+
+class StartupCheckTests(unittest.IsolatedAsyncioTestCase):
+    def test_token_is_cleaned_and_both_places_are_kept(self):
+        for value in ("aa.bb.cc", ' "aa.bb.cc" ', "Bot aa.bb.cc", "DISCORD_TOKEN=aa.bb.cc\n", "'aa.bb.cc'\u200b"):
+            self.assertEqual(startup.clean_token(value), "aa.bb.cc", value)
+        self.assertEqual(startup.clean_token("Botaa.bb.cc"), "aa.bb.cc")
+        self.assertEqual(startup.clean_token("여기에_디스코드_봇_토큰"), "")
+        self.assertEqual(startup.token_choices("a.b.c", '"a.b.c"'), [("호스팅 설정", "a.b.c")])
+        self.assertEqual(startup.token_choices("a.b.c", "d.e.f"), [("호스팅 설정", "a.b.c"), (".env 파일", "d.e.f")])
+        self.assertEqual(startup.token_choices(None, None), [])
+
+    async def find(self, answers, choices):
+        with patch("startup.ask", AsyncMock(side_effect=answers)), patch("asyncio.sleep", AsyncMock()) as sleep, \
+                self.assertLogs("shuffle-bot", "INFO") as logs:
+            token = await startup.find_token(choices)
+        text = "\n".join(logs.output)
+        self.assertNotIn("secret", text)  # 토큰은 콘솔에 나오면 안 된다.
+        return token, text, [call.args[0] for call in sleep.await_args_list]
+
+    async def test_reason_is_told_and_waited_for(self):
+        one, two = [("호스팅 설정", "secret.1")], [("호스팅 설정", "secret.1"), (".env 파일", "secret.2")]
+        me = (200, {"username": "봇"}, 0)
+        gateway = (200, {"session_start_limit": {"total": 1000, "remaining": 9}}, 0)
+        used_up = (200, {"session_start_limit": {"total": 1000, "remaining": 0, "reset_after": 60000}}, 0)
+        self.assertEqual((await self.find([me, gateway], one))[0], "secret.1")
+        self.assertEqual((await self.find([(401, {}, 0), me, gateway], two))[0], "secret.2")
+        token, text, _ = await self.find([(401, {}, 0)], one)
+        self.assertIsNone(token)
+        self.assertIn("거절했습니다(401)", text)
+        for answers, problem, wait in (
+            ([(429, {}, 90), me, gateway], "응답 429", 90), ([me, used_up, me, gateway], "접속 횟수를 다 썼습니다", 65),
+            ([aiohttp.ClientConnectionError(), me, gateway], "연결하지 못했습니다(ClientConnectionError)", 5),
+        ):
+            token, text, waits = await self.find(answers, one)
+            self.assertEqual((token, waits), ("secret.1", [wait]))
+            self.assertIn(problem, text)
 
 
 class FirstConnectionTests(unittest.IsolatedAsyncioTestCase):

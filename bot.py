@@ -7,6 +7,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,8 +15,9 @@ import aiohttp
 import discord
 from bs4 import BeautifulSoup
 from discord.ext import commands, tasks
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
+HOST_TOKEN = os.getenv("DISCORD_TOKEN")  # .env를 읽기 전의 값. 호스팅 설정이 .env보다 먼저다.
 load_dotenv()
 
 from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
@@ -27,6 +29,7 @@ from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     search_words, send_chunks,
 )
 from safety_zone import answer_zone, zone_command  # noqa: E402
+from startup import find_token, token_choices  # noqa: E402
 
 TG_CHANNEL = os.getenv("TG_CHANNEL", "shuffleboost").strip().lstrip("@")
 POLL_INTERVAL_SECONDS = max(10, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
@@ -66,7 +69,11 @@ BONUS_RE = re.compile(
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(), logging.FileHandler("bot.log", encoding="utf-8")],
+    handlers=[
+        logging.StreamHandler(),
+        # 경고가 쌓여도 호스팅 용량을 다 쓰지 않게 한다.
+        RotatingFileHandler("bot.log", maxBytes=2_000_000, backupCount=1, encoding="utf-8"),
+    ],
 )
 log = logging.getLogger("shuffle-bot")
 
@@ -1091,7 +1098,8 @@ class ShuffleBot(commands.Bot):
             except AttributeError as error:
                 if self.ws is not None or not reconnect or self.is_closed():
                     raise
-                cause = type(error.__context__).__name__ if error.__context__ else "알 수 없음"
+                reason = error.__context__
+                cause = f"{type(reason).__name__} {getattr(reason, 'status', '') or ''}".strip() if reason else "알 수 없음"
                 log.warning("디스코드 첫 연결 실패(%s). %d초 뒤 다시 연결합니다.", cause, delay)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 300)
@@ -2087,11 +2095,18 @@ async def on_app_command_error(
 
 
 def main() -> None:
-    token = os.getenv("DISCORD_TOKEN", "").strip()
-    if not token or token.startswith("여기에_"):
+    choices = token_choices(HOST_TOKEN, dotenv_values(find_dotenv()).get("DISCORD_TOKEN"))
+    if not choices:
         raise SystemExit("DISCORD_TOKEN이 설정되지 않았습니다. .env 파일에 봇 토큰을 입력하세요.")
+    token = asyncio.run(find_token(choices))
+    if token is None:
+        time.sleep(30)  # 호스팅이 바로 재시작을 반복하면 디스코드가 더 오래 막는다.
+        raise SystemExit("❌ 쓸 수 있는 봇 토큰이 없습니다. 디스코드 개발자 페이지의 Bot 메뉴에서 토큰을 새로 받아 넣어 주세요.")
     try:
         bot.run(token, log_handler=None)
+    except discord.ConnectionClosed as error:
+        log.error("❌ 디스코드가 접속을 끊었습니다(코드 %s). 4004는 토큰 문제, 4013과 4014는 인텐트 설정 문제입니다.", error.code)
+        raise
     finally:
         if bot.database and not bot.is_closed():
             bot.database.close()
