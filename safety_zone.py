@@ -247,19 +247,23 @@ def row_links(sheet: str, tabs: list[str], ids: dict[str, str]) -> dict[str, str
     return links
 
 
-async def read_sheet(data: bytes, day: date, numbers: list[int], team: str = "") -> dict:
-    started = time.monotonic()
+async def read_sheet(session: aiohttp.ClientSession, sheet: str, day: date, numbers: list[int], team: str = "") -> dict:
+    """Download the sheet and read it in another process, which gets ready during the download."""
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).with_name("safety_sheet.py")), day.isoformat(),
         *(("team", team) if team else (",".join(map(str, numbers)),)),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
+        data = await download(session, sheet)
+        started = time.monotonic()
         output, errors = await asyncio.wait_for(process.communicate(data), timeout=150)
     except asyncio.TimeoutError as error:
-        process.kill()
-        await process.wait()
         raise SafetyError("시트를 읽는 데 너무 오래 걸렸습니다.") from error
+    finally:
+        if process.returncode is None:  # 받지 못했거나 너무 오래 걸렸으면 남겨 두지 않는다.
+            process.kill()
+            await process.wait()
     if process.returncode != 0:
         reason = (errors.decode("utf-8", "replace").strip().splitlines()[-1:] or [""])[0].split(":")[0]
         log.error("시트 읽기 실패: 종료 코드 %s, %s", process.returncode, reason)
@@ -515,7 +519,7 @@ async def missing_answer(bot, query: ZoneQuery) -> list[str]:
     if query.day > now.date():
         raise SafetyError("아직 오지 않은 날은 누락을 확인할 수 없습니다.")
     sheet = await find_sheet(bot)
-    result = await read_sheet(await download(bot.safety.session, sheet), query.day, [], TEAM)
+    result = await read_sheet(bot.safety.session, sheet, query.day, [], TEAM)
     if not result["form"]:
         raise SafetyError("설문지 응답 시트에서 번호와 소속 칸을 찾지 못해 누락을 확인할 수 없습니다.")
     messages, paste, verdict = missing_text(query, result, now)
@@ -581,7 +585,7 @@ async def look_up(bot, query: ZoneQuery) -> dict:
     safety, sheet = bot.safety, await find_sheet(bot)
     preparing = asyncio.create_task(sheet_tabs(safety.session, sheet))  # 시트를 받는 동안 같이 준비한다.
     try:
-        result = await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
+        result = await read_sheet(safety.session, sheet, query.day, query.numbers)
         if result["form"]:
             result["links"] = row_links(sheet, result["tabs"], await preparing)
         return result
@@ -633,7 +637,7 @@ async def answer_zone(bot, message: discord.Message) -> bool:
         if not bot.is_admin_id(user_id):
             raise SafetyError("그레이존 시트는 관리자만 등록할 수 있습니다.")
         async with message.channel.typing():
-            result = await read_sheet(await download(safety.session, link[1]), today_kst().date(), [])
+            result = await read_sheet(safety.session, link[1], today_kst().date(), [])
         safety.set_zone_sheet(link[1])
         await message.channel.send(
             f"### ✅ 그레이존 시트를 등록했습니다\n탭 **{len(result['tabs'])}개**를 읽었습니다.\n"

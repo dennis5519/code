@@ -4,6 +4,7 @@
 따로 실행한다. 번호 대신 `team 제이케이|JK`를 주면 그 업체가 그날 입력한 줄을 모두 찾는다. 표준 입력으로 xlsx를 받아 표준 출력으로 JSON을 낸다. 뜻은 판단하지 않고 칸 내용만 돌려준다.
 """
 import colorsys
+import importlib
 import io
 import json
 import re
@@ -166,6 +167,13 @@ def form_columns(header) -> dict[str, int] | None:
     return columns if {"number", "status"} <= columns.keys() and columns.keys() & {"sent", "day"} else None
 
 
+def tidy(value):
+    """The value as openpyxl gives it: None for an empty cell, and midnight still a datetime."""
+    if value == "":
+        return None
+    return datetime(value.year, value.month, value.day) if type(value) is date else value
+
+
 def search_form(rows, columns: dict[str, int], target: date, numbers: list[int]) -> tuple[dict, dict, dict]:
     """Every different answer of each team for the day, oldest first, the last day each number was answered,
     and the sheet row of each answer.
@@ -178,14 +186,18 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
 
     def get(row, key: str):
         at = columns.get(key)
-        return row[at] if at is not None and at < len(row) else None
+        return tidy(row[at]) if at is not None and at < len(row) else None
 
+    at_number, known = columns["number"], {}  # 같은 번호 칸은 한 번만 해석한다. 4만 줄을 느린 호스팅에서 읽기 때문이다.
     for line, row in enumerate(rows, 2):  # 1번 줄은 제목이다.
-        value = get(row, "number")
-        if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
-            hits = wanted & set(map(int, re.findall(r"\d+", value)))  # "213, 214"처럼 한 칸에 여러 번호
-        else:
-            hits = wanted & {as_number(value)}
+        value = row[at_number] if at_number < len(row) else None
+        hits = known.get((type(value), value))
+        if hits is None:
+            if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
+                hits = wanted & set(map(int, re.findall(r"\d+", value)))  # "213, 214"처럼 한 칸에 여러 번호
+            else:
+                hits = wanted & {as_number(value)}
+            known[type(value), value] = hits
         if not hits:
             continue
         sent = get(row, "sent")
@@ -212,7 +224,7 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
 
 
 class FastSheet:
-    """A tab read with calamine, about ten times faster than openpyxl. Rows and values come out the same way."""
+    """A tab read with calamine, about ten times faster than openpyxl. The values still need tidy()."""
 
     def __init__(self, sheet):
         self.sheet, self.title, self.sheet_state = sheet, sheet.name, "visible"
@@ -222,20 +234,13 @@ class FastSheet:
         header = next(rows, None)
         if header is None:
             return
-        header = tuple(map(self.plain, header))
+        header = tuple(map(tidy, header))
         yield header
         sent = (form_columns(header) or {}).get("sent")
         for row in rows:
-            if sent is not None and isinstance(row[sent], (int, float)):
+            if sent is not None and type(row[sent]) in (float, int):
                 raise ValueError  # 시각을 날짜로 읽지 못했다. 날짜가 틀리면 안 되므로 openpyxl로 다시 읽는다.
-            yield tuple(map(self.plain, row))
-
-    @staticmethod
-    def plain(value):
-        """The value as openpyxl gives it: None for an empty cell, and midnight still a datetime."""
-        if value == "":
-            return None
-        return datetime(value.year, value.month, value.day) if type(value) is date else value
+            yield row
 
 
 def fast_sheets(data: bytes) -> list[FastSheet]:
@@ -267,6 +272,7 @@ def team_entries(sheets, target: date, team: str) -> dict:
     """
     entries, unread, others = [], [], set()
     recent: dict[int, tuple[date, str]] = {}
+    first = target - timedelta(days=RECENT_DAYS)
     form = named = False
     for sheet in sheets:
         rows = sheet.iter_rows(values_only=True)
@@ -275,10 +281,13 @@ def team_entries(sheets, target: date, team: str) -> dict:
             continue
         form, named = True, named or "name" in columns
         for row in rows:
-            cell = {key: row[at] if at < len(row) else None for key, at in columns.items()}
+            at = columns.get("sent", len(row))
+            if "day" not in columns and at < len(row) and isinstance(row[at], datetime) and not first <= row[at].date() <= target:
+                continue  # 대부분의 옛 줄은 여기서 끝난다.
+            cell = {key: tidy(row[at]) if at < len(row) else None for key, at in columns.items()}
             sent = cell.get("sent")
             day = as_date(cell.get("day"), target.year) or as_date(sent, target.year)
-            if not day or not target - timedelta(days=RECENT_DAYS) <= day <= target:
+            if not day or not first <= day <= target:
                 continue
             value = cell["number"]
             if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
@@ -403,6 +412,10 @@ if __name__ == "__main__":
 
         resource.setrlimit(resource.RLIMIT_AS, (400 * 1024 * 1024,) * 2)  # 시트가 커도 봇까지 멈추지 않게
     except (ImportError, ValueError, OSError):
+        pass
+    try:
+        importlib.import_module("python_calamine")  # 시트가 오기 전에 미리 준비한다.
+    except ImportError:
         pass
     target, sheet_data = date.fromisoformat(sys.argv[1]), sys.stdin.buffer.read()
     if sys.argv[2] == "team":

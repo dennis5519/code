@@ -2411,6 +2411,23 @@ class GrayZoneTests(ProgressBase):
         data = self.book({"응답": [header, [46384.4, "김가", 222, "정상 작업 진행", "가나"]]})
         self.assertNotIn("fast", safety_sheet.read_book(data, self.DAY, [222]))
 
+    async def test_reader_is_not_left_running(self):
+        started, make = [], asyncio.create_subprocess_exec
+
+        async def start(*args, **options):
+            started.append(await make(*args, **options))
+            return started[-1]
+
+        with patch("asyncio.create_subprocess_exec", start), patch("safety_zone.download", AsyncMock(side_effect=SafetyError("막힘"))):
+            with self.assertRaisesRegex(SafetyError, "막힘"):
+                await safety_zone.read_sheet(None, "a" * 30, self.DAY, [222])
+        self.assertIsNotNone(started[0].returncode)
+        # 줄이 짧거나 비어 있어도 읽는다.
+        header = ("타임스탬프", "이름", "번호", "진행여부", "소속")
+        sheet = SimpleNamespace(title="응답", iter_rows=lambda values_only: iter([header, (), (datetime(2026, 12, 28, 9), "김가", 7, "정상")]))
+        self.assertEqual(safety_sheet.team_entries([sheet], self.DAY, "JK")["others"], [7])
+        self.assertIn("정상", safety_sheet.form_answers([sheet], self.DAY, [7])["found"]["7"][0])
+
     def test_verdict_at_the_bottom(self):
         ok, us, night = "정상 작업 진행", "제이케이이앤에스", datetime(2026, 12, 28, 20)
         full = self.entries(*(((28, hour), "다른이", number, ok, us) for hour in (9, 15) for number in (38, 43)))
