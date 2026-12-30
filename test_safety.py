@@ -928,6 +928,30 @@ class BackupTests(BackupBase):
         await client.sync_backup(1)
         self.assertEqual(len(dm.backups()), 1)
 
+    async def test_unreachable_user_is_logged_once_and_tried_again_later(self):
+        dm = FakeDM()
+        client = self.start(dm)
+        self.fill(client)
+        send = dm.send
+        error = discord.Forbidden(SimpleNamespace(status=403, reason=""), {"code": 50278, "message": "no mutual guilds"})
+        dm.send = AsyncMock(side_effect=error)
+        with self.assertLogs("shuffle-bot", "WARNING") as logs:
+            for _ in range(5):
+                await client.sync_backup(1)
+            self.assertEqual(dm.send.await_count, 1)  # 10초마다 다시 보내지 않는다.
+            await client.sync_backup(1, dm, save=False)
+            await client.sync_backup(1, dm)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("사용자 1): 봇과 같은 서버에 없습니다", logs.output[0])
+        # 서버에 들어온 뒤에는 재시작하지 않아도 보관한다.
+        dm.send = send
+        await client.sync_backup(1)
+        self.assertEqual(dm.backups(), [])
+        client.backup_unreachable[1] = time.monotonic() - 1
+        await client.sync_backup(1)
+        self.assertEqual(len(dm.backups()), 1)
+        self.assertEqual(client.backup_unreachable, {})
+
     async def test_file_can_be_moved_to_a_new_bot(self):
         old_dm, new_dm = FakeDM(), FakeDM(bot_id=100)
         old = self.start(old_dm)
@@ -1863,7 +1887,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_every_member_is_restored_before_a_scan(self):
         client = ShuffleBot()
         client.safety = SimpleNamespace(members=lambda: {5: "가", 6: "나"})
-        client.backup_unreachable.add(6)
+        client.backup_unreachable[6] = time.monotonic() + 60
 
         async def sync(user_id, channel=None, save=True):
             self.assertFalse(save)

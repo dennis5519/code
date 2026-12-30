@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -955,6 +956,9 @@ class RecordPager(discord.ui.View):
 CODE_COMMANDS = ("채널설정", "패널", "알림역할", "기록", "기록동기화", "상태", "코드등록", "일시정지", "재개", "테스트", "코드알림")
 
 
+BACKUP_RETRY_SECONDS = 30 * 60
+
+
 class ShuffleBot(commands.Bot):
     def __init__(self):
         # 서버 정보와 봇에게 온 DM만 받고, 메시지 캐시는 두지 않아 메모리를 아낀다.
@@ -979,7 +983,8 @@ class ShuffleBot(commands.Bot):
         self.safety: SafetyAssistant | None = None
         self.backup_locks: dict[int, asyncio.Lock] = {}
         self.backup_checked: set[int] = set()  # 되살릴 기록이 있는지 이미 확인한 사용자
-        self.backup_unreachable: set[int] = set()
+        self.backup_unreachable: dict[int, float] = {}  # DM을 보낼 수 없는 사용자와 다시 시도할 시각
+        self.backup_warned: set[int] = set()
 
     async def setup_hook(self):
         self.database = Database(DATABASE_PATH)
@@ -1577,9 +1582,9 @@ class ShuffleBot(commands.Bot):
         """Members share what was collected, so read every member's file before a scan. False if one could not be read."""
         await self.restore_members()
         users = ADMIN_IDS | SAFETY_USER_IDS | set(self.safety.members())
-        for user_id in users - self.backup_checked - self.backup_unreachable:
+        for user_id in users - self.backup_checked - self.backup_unreachable.keys():
             await self.sync_backup(user_id, save=False)
-        return not users - self.backup_checked - self.backup_unreachable
+        return not users - self.backup_checked - self.backup_unreachable.keys()
 
     async def sync_backup(self, user_id: int, channel=None, save: bool = True) -> None:
         """Restore a lost journal from the user's DM once, then keep the file there up to date.
@@ -1587,7 +1592,7 @@ class ShuffleBot(commands.Bot):
         Nothing is uploaded until the restore check has succeeded, so an empty database after a restart
         can't overwrite a good backup.
         """
-        if self.user is None or (channel is None and user_id in self.backup_unreachable):
+        if self.user is None or (channel is None and time.monotonic() < self.backup_unreachable.get(user_id, 0)):
             return
         async with self.backup_locks.setdefault(user_id, asyncio.Lock()):
             try:
@@ -1607,9 +1612,13 @@ class ShuffleBot(commands.Bot):
                         )
                 if save:
                     await self.safety.save_backup(channel, user_id, self.is_admin_id(user_id))
+                    self.backup_unreachable.pop(user_id, None)
             except (discord.NotFound, discord.Forbidden) as error:
-                self.backup_unreachable.add(user_id)
-                log.warning("업무일지 보관 파일을 보낼 수 없는 사용자입니다: %s", error)
+                self.backup_unreachable[user_id] = time.monotonic() + BACKUP_RETRY_SECONDS
+                if user_id not in self.backup_warned:
+                    self.backup_warned.add(user_id)
+                    reason = "봇과 같은 서버에 없습니다. 봇을 서버에 초대해 주세요" if error.code == 50278 else str(error)
+                    log.warning("업무일지 보관 파일을 보낼 수 없습니다(사용자 %s): %s", user_id, reason)
             except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as error:
                 log.warning("업무일지 보관 실패, 나중에 재시도합니다: %s", error)
             except Exception:
