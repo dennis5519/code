@@ -2268,6 +2268,79 @@ class GrayZoneTests(ProgressBase):
         self.assertIn("P3 응답 탭 2번째 줄", text)
         self.assertIn("P4 응답 탭 2번째 줄", text)
 
+    async def test_every_number_links_to_its_row(self):
+        page = (
+            r'items.push({name: "P4 \x27응답\x27", pageUrl: "https:\/\/docs.google.com\/x?gid\x3d11", gid: "11",initialSheet: true});'
+            r'items.push({name: "P3", pageUrl: "https:\/\/docs.google.com\/y", gid: "22",initialSheet: false});'
+        )
+        self.assertEqual(safety_zone.tab_ids(page), {"P4 '응답'": "11", "P3": "22"})
+        self.assertEqual(safety_zone.tab_ids('<li id="sheet-button-7"><a href="#">가 &amp; 나</a></li>'), {"가 & 나": "7"})
+        self.assertEqual(safety_zone.tab_ids("<html>로그인</html>"), {})
+        self.addCleanup(safety_zone.tab_cache.clear)
+
+        header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
+
+        def row(number, status="정상 작업 진행", hour=10, team="가나"):
+            return [datetime(2026, 12, 28, hour), "가", number, status, team]
+
+        off = row(211, "오전 작업 취소", 9, "다라")
+        tabs, body, calls = {"P4 '응답'": [header, row(211), row(72, hour=8), row(72, hour=9, team="다라")], "P3": [header, off]}, page, []
+
+        async def handler(request):
+            calls.append(1)
+            if body is None:
+                raise web.HTTPForbidden
+            return web.Response(text=body)
+
+        client = await self.client(handler)
+        self.assistant.set_zone_sheet("a" * 30)
+        base = "https://docs.google.com/spreadsheets/d/" + "a" * 30 + "/edit#"
+
+        async def ask(numbers="211 72"):
+            with patch("safety_zone.download", AsyncMock(return_value=self.book(tabs))):
+                query = safety_zone.zone_query(f"12/28 {numbers}", self.DAY)
+                return safety_zone.zone_text(query, await safety_zone.look_up(client, query))
+
+        text, = await ask()
+        self.assertIn(f"[P3 탭 2번째 줄](<{base}gid=22&range=A2>)", text)
+        self.assertIn(f"[P4 '응답' 탭 2번째 줄](<{base}gid=11&range=A2>)", text)
+        self.assertIn(f"✅ **정상작업진행**　[↗ 시트](<{base}gid=11&range=A4>)", text)  # 마지막 답의 줄
+        await ask()
+        self.assertEqual(len(calls), 1)  # 탭 번호는 한 번만 읽는다.
+        # 어떤 문제가 생겨도 답은 그대로 나오고 링크만 빠진다.
+        for body in ("모르는 화면", None):
+            safety_zone.tab_cache.clear()
+            text, = await ask()
+            self.assertNotIn("](<", text)
+            self.assertIn("P3 탭 2번째 줄", text)
+            self.assertIn("**72번**　✅ **정상작업진행**\n", text)
+        with patch.object(self.assistant, "session", None):
+            self.assertIn("✅", (await ask())[0])
+
+        async def slow(request):
+            await asyncio.sleep(5)
+
+        client = await self.client(slow)
+        with patch("safety_zone.LINK_SECONDS", 0.05):
+            self.assertIn("✅", (await ask())[0])
+        client = await self.client(handler)
+        tabs = {"응답": [header, row(211), off]}
+        text, = await ask("211")
+        self.assertIn(f"[3번째 줄](<{base}range=A3>)", text)
+
+        for tabs in (
+            {"가" * 30: [header, *(row(n) for n in range(100, 150))]},
+            {"가" * 30: [header, *(row(n, status, hour, f"업체{hour}" * 8) for n in range(100, 150) for hour in range(1, 10)
+                                 for status in ("정상 작업 진행", "오전 작업 취소"))], "나": [header]},
+        ):
+            safety_zone.tab_cache.clear()
+            body = 'name: "' + "가" * 30 + '", gid: "1234567890"'
+            texts = await ask("100~149")
+            self.assertLessEqual(max(map(len, texts)), 2000)
+            for number in range(100, 150):
+                block = "\n".join(texts).split(f"**{number}번**")[1].split("번**")[0]
+                self.assertIn("](<", block)  # 번호마다 링크가 있다.
+
     def test_roster_edge_cases(self):
         good = {"tabs": [], "form": True, "found": {str(n): ["정상 작업 진행"] for n in (194, 222)}}
         good["found"]["199"] = ["전일 작업 취소"]
@@ -2470,7 +2543,8 @@ class GrayZoneTests(ProgressBase):
         self.assistant.set_zone_sheet("a" * 30)
         for expected in ("링크가 있는 모든 사용자", "응답 500", "로그인 화면", "읽지 못했습니다"):
             context = self.assertLogs("safety", "ERROR") if expected == "읽지 못했습니다" else contextlib.nullcontext()
-            with context, self.assertRaisesRegex(SafetyError, expected):
+            with context, patch("safety_zone.sheet_tabs", AsyncMock(return_value={})), \
+                     self.assertRaisesRegex(SafetyError, expected):
                 await safety_zone.answer_zone(client, make_message("그레이존 222"))
 
 
