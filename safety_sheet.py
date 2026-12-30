@@ -1,7 +1,7 @@
 """그레이존 시트에서 날짜와 번호에 맞는 칸 찾기.
 
 시트가 크면 메모리를 많이 쓰므로 봇 안에서 import하지 않고 `python safety_sheet.py 2026-12-28 222,199`로
-따로 실행한다. 표준 입력으로 xlsx를 받아 표준 출력으로 JSON을 낸다. 뜻은 판단하지 않고 칸 내용만 돌려준다.
+따로 실행한다. 번호 대신 `team 제이케이|JK`를 주면 그 업체가 그날 입력한 줄을 모두 찾는다. 표준 입력으로 xlsx를 받아 표준 출력으로 JSON을 낸다. 뜻은 판단하지 않고 칸 내용만 돌려준다.
 """
 import colorsys
 import io
@@ -9,10 +9,11 @@ import json
 import re
 import sys
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 MAX_ROWS = 20_000
 MAX_CELLS = 300_000
+RECENT_DAYS = 14  # 우리가 맡던 번호인지 볼 때 거슬러 올라가는 날
 MAX_UNPACKED = 200 * 1024 * 1024
 DATE_RE = re.compile(
     r"^\D{0,3}(?:(\d{4}|\d{2})\s*[-./년]\s*)?(\d{1,2})\s*(?:[-./]|월)\s*(\d{1,2})\s*일?\.?\s*(?:\(?[월화수목금토일](?:요일)?\)?)?(?:$|\s)"
@@ -157,7 +158,7 @@ def form_columns(header) -> dict[str, int] | None:
         for key, pattern in (
             ("number", r"TBM.*(넘버|번호)|^\W*\d*\W*(넘버|번호)"), ("status", r"진행|취소|여부"), ("team", r"소속|업체|회사"),
             ("sent", r"타임스탬프|Timestamp"), ("day", r"날짜|일자|작업일"),
-            ("site", r"현장|구역|라인|위치|장소"),
+            ("site", r"현장|구역|라인|위치|장소"), ("name", r"이름|성명|성함"),
         ):
             if key not in columns and re.search(pattern, name, re.IGNORECASE):
                 columns[key] = at
@@ -210,6 +211,51 @@ def search_form(rows, columns: dict[str, int], target: date, numbers: list[int])
     )
 
 
+def team_entries(book, target: date, team: str) -> dict:
+    """Every row the team sent for the day, and what is needed to guess which numbers it missed.
+
+    Names are given only for the team itself. Of other teams only the numbers are kept.
+    """
+    entries, unread, others = [], [], set()
+    recent: dict[int, tuple[date, str]] = {}
+    form = named = False
+    for sheet in book.worksheets:
+        if sheet.sheet_state != "visible":
+            continue
+        rows = sheet.iter_rows(values_only=True)
+        columns = form_columns(next(rows, ()))
+        if not columns or "team" not in columns:
+            continue
+        form, named = True, named or "name" in columns
+        for row in rows:
+            cell = {key: row[at] if at < len(row) else None for key, at in columns.items()}
+            sent = cell.get("sent")
+            day = as_date(cell.get("day"), target.year) or as_date(sent, target.year)
+            if not day or not target - timedelta(days=RECENT_DAYS) <= day <= target:
+                continue
+            value = cell["number"]
+            if isinstance(value, str) and re.fullmatch(r"[\d\s,./번]+", value):
+                numbers = {int(number) for number in re.findall(r"\d+", value)}
+            else:
+                numbers = {as_number(value)} - {None}
+            ours = re.search(team, re.sub(r"\s", "", show(cell["team"])), re.IGNORECASE)
+            name = show(cell.get("name"))[:30]
+            if not ours:
+                others |= numbers if day == target else set()
+            elif day < target:
+                for number in numbers:
+                    recent[number] = max((day, name), recent.get(number, (day, name)))
+            else:
+                if not numbers:
+                    unread.append([name, show(value)[:40]])
+                at = sent.strftime("%Y-%m-%d %H:%M") if isinstance(sent, datetime) else ""
+                entries += [[number, name, at, show(cell["status"])[:60]] for number in sorted(numbers)]
+    return {
+        "form": form, "named": named, "entries": entries, "unread": unread, "others": sorted(others),
+        "recent": {number: [show(day), name] for number, (day, name) in recent.items()},
+    }
+
+
 def read_tab(sheet, room: int) -> dict:
     cells, colors = {}, {}
     for row_number, row in enumerate(sheet.iter_rows(), 1):
@@ -227,13 +273,17 @@ def read_tab(sheet, room: int) -> dict:
     return cells
 
 
-def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
+def open_book(data: bytes):
     from openpyxl import load_workbook
 
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
             raise MemoryError
-    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    return load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+
+
+def read_book(data: bytes, target: date, numbers: list[int]) -> dict:
+    book = open_book(data)
     sheets = [sheet for sheet in book.worksheets if sheet.sheet_state == "visible"]
     days = {sheet.title: tab_date(sheet.title, target.year) for sheet in sheets}
     today = [sheet for sheet in sheets if days[sheet.title] == target]
@@ -285,6 +335,9 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_AS, (400 * 1024 * 1024,) * 2)  # 시트가 커도 봇까지 멈추지 않게
     except (ImportError, ValueError, OSError):
         pass
-    wanted = [int(value) for value in sys.argv[2].split(",") if value]
-    result = read_book(sys.stdin.buffer.read(), date.fromisoformat(sys.argv[1]), wanted)
+    target, sheet_data = date.fromisoformat(sys.argv[1]), sys.stdin.buffer.read()
+    if sys.argv[2] == "team":
+        result = team_entries(open_book(sheet_data), target, sys.argv[3])
+    else:
+        result = read_book(sheet_data, target, [int(value) for value in sys.argv[2].split(",") if value])
     sys.stdout.write(json.dumps(result))

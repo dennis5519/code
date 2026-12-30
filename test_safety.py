@@ -2341,6 +2341,82 @@ class GrayZoneTests(ProgressBase):
                 block = "\n".join(texts).split(f"**{number}번**")[1].split("번**")[0]
                 self.assertIn("](<", block)  # 번호마다 링크가 있다.
 
+    def entries(self, *rows, day=28):
+        header = ["타임스탬프", "1) 이름", "2) TBM 넘버", "2-2) 작업 진행/취소여부", "3) 소속"]
+        body = [[datetime(2026, 12, *when), name, number, status, team] for when, name, number, status, team in rows]
+        data = self.book({"설문지 응답 시트1": [header, *body]})
+        return json.loads(json.dumps(safety_sheet.team_entries(safety_sheet.open_book(data), date(2026, 12, day), safety_zone.TEAM)))
+
+    def test_missing_entries(self):
+        ok, us, them = "정상 작업 진행", "제이케이이앤에스", "가나건설"
+        result = self.entries(
+            ((28, 9, 5), "김가", 192, ok, us), ((28, 16, 5), "김가", 192, ok, us),  # 같은 답이 두 번이어도 둘 다 본다.
+            ((28, 11, 59), "이나", 197, ok, us), ((28, 13), "박다", "210, 211", ok, "JK 이앤에스"),
+            ((28, 8), "최라", 215, "전일 작업 취소 (오전/오후 종일)", us), ((28, 8), "정마", "모름", ok, us),
+            ((28, 8), "남의이름", 92, ok, them), ((28, 8), "남의이름", 300, ok, them),
+            ((27, 9), "한바", 92, ok, us), ((26, 9), "옛날", 92, ok, us), ((27, 9), "한바", 77, ok, us), ((1, 9), "한바", 300, ok, us),
+        )
+        self.assertNotIn("남의이름", json.dumps(result, ensure_ascii=False))
+        night = datetime(2026, 12, 28, 19, 50)
+        (text,), paste = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), result, night)
+        for part in (
+            "한쪽 빠짐 **3개** · ❌ 입력 없음 **1개** · ✅ 완료 **1개** · ⚠️ 확인 **1개**",
+            "> **197번** 이나 · 오전 ✅ 11:59 · 오후 ❌", "> **210번** 박다 · 오전 ❌ · 오후 ✅ 13:00", "> **92번** · 최근 입력 한바 12/27",
+            "> **215번** 최라 · 전일 취소로 입력", "> 김가 · 192", "> 정마 · 모름", "담당이 아닐 수 있음): 300", "아무도 없음: 77",
+        ):
+            self.assertIn(part, text)
+        self.assertEqual(text.count("**") % 2, 0)
+        self.assertEqual(paste, "12/28 그레이존 입력 누락\n92번 오전·오후\n197번 오후 (이나)\n210번 오전 (박다)\n211번 오전 (박다)")
+        # 오전에는 오후 것을 누락이라고 하지 않는다.
+        (text,), paste = safety_zone.missing_text(safety_zone.ZoneQuery(self.DAY, [197]), result, datetime(2026, 12, 28, 11, 59))
+        self.assertIn("✅ 완료 **1개**", text)
+        self.assertEqual(paste, "")
+        # 명단이 있으면 담당자 이름으로, 대신 입력한 사람도 알 수 있게
+        roster = "누락 12/28\nP4L\n\n김가 192 (그레이존, 천장 속)\n오전 오후 완료\n강사 197 (그레이존, DS)\n윤아 93 (그레이존)"
+        (text,), paste = safety_zone.missing_text(safety_zone.missing_query(roster, self.DAY), result, night)
+        self.assertIn("> **197번** 강사 담당 · 이나 입력 · 오전 ✅ 11:59 · 오후 ❌", text)
+        self.assertIn("> **93번** · 윤아", text)
+        self.assertIn("명단에 없는 번호로 들어온 입력", text)
+        self.assertIn("197번 오후 (강사)\n93번 오전·오후 (윤아)", paste)
+        many = self.entries(*(((28, 9), "가" * 20 + str(n), n, ok, us) for n in range(100, 400)))
+        texts, _ = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), many, night)
+        self.assertLessEqual(max(map(len, texts)), 1901)
+        for number in range(100, 400):
+            self.assertIn(f"**{number}번**", "\n".join(texts))
+
+    def test_missing_question_is_not_a_memo(self):
+        day = lambda text: getattr(safety_zone.missing_query(text, self.DAY), "day", None)
+        numbers = lambda text: getattr(safety_zone.missing_query(text, self.DAY), "numbers", None)
+        for text in ("누락", "/누락", "그레이존 누락", "입력 누락 확인", "누락 오늘", "누락 확인해줘", "누락?"):
+            self.assertEqual((day(text), numbers(text)), (self.DAY, []), text)
+        self.assertEqual((day("누락 12/27"), numbers("누락 12/27")), (date(2026, 12, 27), []))
+        self.assertEqual(numbers("누락 12/27 92 93 197~199"), [92, 93, 197, 198, 199])
+        for text in ("누락 볼트 3개", "안전고리 체결 누락", "누락된 안전난간", "P4L 7F 누락", "12/28 222", "누락방지망 미설치"):
+            self.assertIsNone(safety_zone.missing_query(text, self.DAY), text)
+
+    async def test_missing_through_the_bot(self):
+        header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
+        data = self.book({"응답": [header, [datetime(2026, 12, 28, 9), "김가", 192, "정상 작업 진행", "제이케이이앤에스"]]})
+
+        async def handler(request):
+            return web.Response(body=data)
+
+        client = await self.client(handler)
+        self.assistant.set_zone_sheet("a" * 30)
+        with patch("safety_zone.today_kst", return_value=datetime(2026, 12, 28, 20)):
+            message = make_message("누락")
+            self.assertTrue(await safety_zone.answer_zone(client, message))
+            texts = [call.args[0] for call in message.channel.send.await_args_list]
+            self.assertIn("**192번** 김가 · 오전 ✅ 09:00 · 오후 ❌", texts[0])
+            self.assertEqual(texts[1], "```\n12/28 그레이존 입력 누락\n192번 오후 (김가)\n```")
+            with self.assertRaisesRegex(SafetyError, "아직 오지 않은"):
+                await safety_zone.answer_zone(client, make_message("누락 12/29"))
+            self.assertFalse(await safety_zone.answer_zone(client, make_message("누락 볼트 3개")))
+            client.can_use_safety = lambda user_id: True
+            interaction = SimpleNamespace(user=SimpleNamespace(id=1), response=AsyncMock(), followup=AsyncMock())
+            await safety_zone.zone_command(client, interaction, "누락", "12/28")
+            self.assertIn("**192번**", interaction.followup.send.await_args_list[0].args[0])
+
     def test_roster_edge_cases(self):
         good = {"tabs": [], "form": True, "found": {str(n): ["정상 작업 진행"] for n in (194, 222)}}
         good["found"]["199"] = ["전일 작업 취소"]

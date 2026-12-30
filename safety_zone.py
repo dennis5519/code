@@ -23,6 +23,8 @@ MAX_NUMBERS = 50
 MAX_LINKS, SHOWN_LINKS = 30, 5  # 답이 다른 번호의 줄마다 거는 링크: 전체와 번호 하나에
 LINK_SECONDS = 8  # 링크를 준비하는 데 쓰는 시간. 넘으면 링크 없이 답한다.
 TAB_CACHE_SECONDS = 3600
+TEAM = "제이케이|JK"  # 누락 확인에서 우리 업체로 보는 소속
+NOON = 12  # 이 시각 전에 입력했으면 오전, 뒤면 오후
 MAX_SHOWN = 8  # 번호 하나에 보여 줄 답의 수. 판단은 모든 답으로 한다.
 NORMAL = "정상작업진행"
 MORNING, AFTERNOON = f"오전 작업완료({NORMAL})", f"오후 작업완료({NORMAL})"  # 사용자가 정한 양식
@@ -224,9 +226,10 @@ def row_links(sheet: str, tabs: list[str], ids: dict[str, str]) -> dict[str, str
     return links
 
 
-async def read_sheet(data: bytes, day: date, numbers: list[int]) -> dict:
+async def read_sheet(data: bytes, day: date, numbers: list[int], team: str = "") -> dict:
     process = await asyncio.create_subprocess_exec(
-        sys.executable, str(Path(__file__).with_name("safety_sheet.py")), day.isoformat(), ",".join(map(str, numbers)),
+        sys.executable, str(Path(__file__).with_name("safety_sheet.py")), day.isoformat(),
+        *(("team", team) if team else (",".join(map(str, numbers)),)),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -332,6 +335,143 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
     return messages
 
 
+def missing_query(text: str, today: date) -> ZoneQuery | None:
+    """Understand "누락", "누락 12/29", "누락 92 93" or "누락" on top of a pasted roster. A memo that only starts with 누락 isn't one."""
+    first, _, below = text.strip().removeprefix("/").partition("\n")
+    match = re.match(r"(?:그레이존\s*)?(?:입력\s*)?누락(?=$|[\s\d?!.])", first.strip())
+    if not match:
+        return None
+    if roster_rows(below.splitlines()):
+        first = re.sub(r"그레이존", " ", first)  # 첫 줄은 명단이 아니다.
+        day, _ = pick_day(first, today)
+        query = zone_query(below, today)
+        return ZoneQuery(day or query.day, query.numbers, query.lines, query.unread)
+    rest = f"{first[match.end():]}\n{below}"
+    rest = re.sub(r"해\s*(?:줘|주세요)|주세요|누구|사람|대원", " ", rest)
+    if not WORDS_RE.sub(" ", DAY_RE.sub(" ", rest)).strip():
+        return ZoneQuery(pick_day(rest, today)[0] or today, [])
+    return zone_query(f"그레이존 {rest}", today)
+
+
+def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
+    """(messages, text to paste into the chat). Names people, so only what the sheet shows is called missing."""
+    def plain(value: str) -> str:
+        return discord.utils.escape_markdown(value or "이름 없음")
+
+    def short(numbers: list[int]) -> str:
+        return ", ".join(map(str, numbers[:30])) + (f" 외 {len(numbers) - 30}개" if len(numbers) > 30 else "")
+
+    def same(one: str, other: str) -> bool:
+        one, other = (re.sub(r"\s|\d|JK|대원|조장|반장|님", "", name, flags=re.IGNORECASE) for name in (one, other))
+        return bool(one and other) and (one in other or other in one)
+
+    day = query.day.isoformat()
+    halves: dict[int, dict[str, list]] = {}
+    for number, name, sent, status in result["entries"]:
+        spots = halves.setdefault(number, {"오전": [], "오후": [], "기타": []})
+        off = "취소" in status and re.search(r"전일|종일", status)
+        half = "기타" if off or not sent.startswith(day) else "오전" if int(sent[11:13]) < NOON else "오후"
+        spots[half].append((sent, name, "전일 취소" if off else ""))
+    owners: dict[int, list[str]] = {}
+    for _, name, numbers, _ in roster_rows(query.lines):
+        for number in numbers:
+            owners.setdefault(number, []).append(name.strip(" ■-·"))
+    # 오전에 물으면 오후 것은 아직 안 한 것이 당연하다.
+    early = query.day == now.date() and now.hour < NOON
+    due = ["오전"] if early else ["오전", "오후"]
+    recent = {int(number): seen for number, seen in result["recent"].items()}
+    others = set(result["others"])
+    asked = query.numbers or sorted(set(halves) | (others & set(recent)))
+
+    partly, nothing, unsure, done, paste = [], [], [], {}, []
+    for number in asked:
+        spots = halves.get(number)
+        who = ", ".join(owners.get(number, []))
+        if not spots:
+            seen = recent.get(number)
+            hint = who and plain(who) or (seen and f"최근 입력 {plain(seen[1])} {seen[0]}") or ""
+            nothing.append(f"> **{number}번**" + (f" · {hint}" if hint else ""))
+            paste.append(f"{number}번 {'·'.join(due)}" + (f" ({who})" if who else ""))
+            continue
+        names = list(dict.fromkeys(name for half in spots.values() for _, name, _ in half))
+        if owners.get(number) and not any(same(owner, name) for owner in owners[number] for name in names):
+            label = f"{plain(who)} 담당 · {plain(', '.join(names))} 입력"
+        else:
+            label = plain(", ".join(names))
+        gone = [half for half in due if not spots[half]]
+        if spots["기타"] and gone:
+            why = "전일 취소로 입력" if any(off for *_, off in spots["기타"]) else "다른 날이나 모르는 시각에 입력"
+            unsure.append(f"> **{number}번** {label} · {why}")
+        elif gone:
+            shown = [
+                f"{half} ❌" if half in gone else f"{half} ✅ {spots[half][-1][0][11:]}" if spots[half] else f"{half} 아직"
+                for half in ("오전", "오후")
+            ]
+            partly.append(f"> **{number}번** {label} · {' · '.join(shown)}")
+            paste.append(f"{number}번 {'·'.join(gone)}" + (f" ({who or ', '.join(filter(None, names))})" if who or any(names) else ""))
+        else:
+            done.setdefault(label, []).append(number)
+
+    count = sum(map(len, done.values()))
+    head = (
+        f"### 📋 그레이존 누락 확인 · {day_label(day)}\n-# JK 입력만 · {now:%H:%M}에 읽은 시트 기준 · 낮 12시로 오전/오후 구분\n"
+        f"❌ 한쪽 빠짐 **{len(partly)}개** · ❌ 입력 없음 **{len(nothing)}개** · ✅ 완료 **{count}개**"
+        + (f" · ⚠️ 확인 **{len(unsure)}개**" if unsure else "") + ("\n-# 아직 오전이라 오전 입력만 봤습니다." if early else "")
+    )
+    why = "" if query.numbers else "\n-# 최근 2주 안에 JK가 입력했고, 오늘은 다른 업체만 입력한 번호".replace("오늘", "이날")
+    lines = [head]
+    for title, rows in (
+        ("❌ 한쪽 빠짐", partly), ("❌ 입력 없음" + why.replace("\n", "**\n", 1), nothing), ("⚠️ 직접 확인", unsure),
+        ("✅ 완료" + ("(오전)" if early else "(오전·오후)"), [
+            f"> {label} · {', '.join(map(str, numbers))}" for label, numbers in sorted(done.items())
+        ]),
+    ):
+        if rows:
+            lines += [f"\n**{title}" + ("" if "**" in title else "**"), *rows]
+    if result["unread"]:
+        lines += ["\n**⚠️ 번호를 읽지 못한 입력**", *(f"> {plain(name)} · {plain(value or '(빈칸)')}" for name, value in result["unread"])]
+    if query.numbers:
+        extra = [
+            f"> {plain(', '.join(dict.fromkeys(name for half in halves[number].values() for _, name, _ in half)))} · {number}번"
+            for number in sorted(set(halves) - set(query.numbers))
+        ] if nothing and query.lines else []
+        if extra:
+            lines += ["\n**🔎 명단에 없는 번호로 들어온 입력**\n-# 번호를 잘못 고른 것일 수 있습니다.", *extra]
+        if query.unread:
+            lines += ["\n**⚠️ 번호를 읽지 못한 명단 줄**", *(f"> {plain(line[:60])}" for line in query.unread)]
+    else:
+        if away := sorted(others - set(halves) - set(recent)):
+            lines.append(f"\n-# 🔎 다른 업체만 입력(JK 담당이 아닐 수 있음): {short(away)}")
+        if quiet := sorted(set(recent) - set(halves) - others):
+            lines.append(f"-# 🔎 최근 2주 안에 JK가 입력했지만 이날은 아무도 없음: {short(quiet)}")
+        lines.append("-# 담당 명단 없이 찾은 것이라 빠진 번호가 더 있을 수 있습니다. 정확히 보려면 `누락 92 93 197~210`처럼 번호를 같이 보내 주세요.")
+    if not result["named"]:
+        lines.append("-# ⚠ 시트에서 이름 칸을 찾지 못했습니다.")
+    messages = [""]
+    for line in lines:
+        while line:
+            piece, line = line[:1900], line[1900:]
+            if len(messages[-1]) + len(piece) > 1900:
+                messages.append("")
+            messages[-1] += ("\n" if messages[-1] else "") + piece.removeprefix("" if messages[-1] else "\n")
+    text = f"{query.day.month}/{query.day.day} 그레이존 입력 누락\n" + "\n".join(paste) if paste else ""
+    return messages, text
+
+
+async def missing_answer(bot, query: ZoneQuery) -> list[str]:
+    now = today_kst()
+    if query.day > now.date():
+        raise SafetyError("아직 오지 않은 날은 누락을 확인할 수 없습니다.")
+    sheet = await find_sheet(bot)
+    result = await read_sheet(await download(bot.safety.session, sheet), query.day, [], TEAM)
+    if not result["form"]:
+        raise SafetyError("설문지 응답 시트에서 번호와 소속 칸을 찾지 못해 누락을 확인할 수 없습니다.")
+    messages, paste = missing_text(query, result, now)
+    if paste and len(paste) < 1900:
+        messages.append("```\n" + paste.replace("`", "'") + "\n```")
+    return messages
+
+
 def fill_roster(query: ZoneQuery, result: dict, status: str) -> tuple[str, int]:
     """Put the status under every roster line that has none and whose numbers are all normal."""
     lines, count = list(query.lines), 0
@@ -375,13 +515,18 @@ class RosterView(discord.ui.View):
                 pass
 
 
-async def look_up(bot, query: ZoneQuery) -> dict:
+async def find_sheet(bot) -> str:
     safety = bot.safety
     if not safety.zone_sheet():
         await bot.restore_members()  # 재시작 뒤에는 시트 주소가 관리자의 보관 파일에만 있다.
     sheet = safety.zone_sheet()
     if not sheet:
         raise SafetyError("등록된 그레이존 시트가 없습니다. 관리자가 구글 시트 링크를 봇에게 DM으로 보내면 등록됩니다.")
+    return sheet
+
+
+async def look_up(bot, query: ZoneQuery) -> dict:
+    safety, sheet = bot.safety, await find_sheet(bot)
     preparing = asyncio.create_task(sheet_tabs(safety.session, sheet))  # 시트를 받는 동안 같이 준비한다.
     try:
         result = await read_sheet(await download(safety.session, sheet), query.day, query.numbers)
@@ -403,10 +548,11 @@ async def zone_command(bot, interaction: discord.Interaction, numbers: str, day:
     try:
         today = today_kst().date()
         known = not day or pick_day(day if DAY_RE.search(day) else re.sub(r"^\s*(\d{2})(\d{2})\s*$", r"\1/\2", day), today)[0]
-        query = zone_query(f"그레이존 {day} {numbers}", today) if known else None
+        missing = missing_query(f"{numbers} {day}", today) if known else None
+        query = missing or (zone_query(f"그레이존 {day} {numbers}", today) if known else None)
         if not query:
             raise SafetyError("번호를 읽지 못했습니다. 번호는 `72 222` 또는 `72~80`, 날짜는 `12/28`처럼 적어 주세요.")
-        texts = zone_text(query, await look_up(bot, query))
+        texts = await missing_answer(bot, query) if missing else zone_text(query, await look_up(bot, query))
     except SafetyError as error:
         texts = [f"⚠️ {error}"]
     except Exception:
@@ -421,6 +567,12 @@ async def answer_zone(bot, message: discord.Message) -> bool:
     if message.attachments:
         return False
     link = LINK_RE.search(message.content)
+    if not link and (missing := missing_query(message.content, today_kst().date())):
+        async with message.channel.typing():
+            texts = await missing_answer(bot, missing)
+        for text in texts:
+            await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        return True
     query = None if link else zone_query(message.content, today_kst().date())
     if not link and not query:
         return False
