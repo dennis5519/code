@@ -838,5 +838,36 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.consecutive_failures, 1)
 
 
+class FirstConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_first_connection_does_not_stop_the_bot(self):
+        client = ShuffleBot()
+        tries = []
+
+        async def from_client(target, **options):
+            tries.append(options)
+            if len(tries) <= 2:
+                raise OSError("연결 끊김")
+            await client.http.close()
+            client._closed = True
+            client._closing_task = asyncio.create_task(asyncio.sleep(0))
+            raise asyncio.TimeoutError
+
+        with patch("discord.client.DiscordWebSocket.from_client", from_client), \
+                patch("asyncio.sleep", AsyncMock()) as sleep, self.assertLogs(level="WARNING") as logs:
+            await client.connect()
+        self.assertEqual(len(tries), 3)
+        self.assertTrue(all(options["initial"] and "resume" not in options for options in tries))
+        self.assertIn(5, [call.args[0] for call in sleep.await_args_list])
+        self.assertIn(10, [call.args[0] for call in sleep.await_args_list])
+        self.assertTrue(any("첫 연결 실패(OSError)" in line for line in logs.output))
+
+    async def test_other_errors_still_come_out(self):
+        client = ShuffleBot()
+        client.ws = object()
+        with patch("discord.Client.connect", AsyncMock(side_effect=AttributeError("다른 오류"))):
+            with self.assertRaises(AttributeError):
+                await client.connect()
+
+
 if __name__ == "__main__":
     unittest.main()

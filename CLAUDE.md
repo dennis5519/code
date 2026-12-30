@@ -52,6 +52,7 @@ UI 문구, 로그, 문서는 한국어. 설치법은 README.md 참고. README에
 - 링크 페이지는 자동으로 읽지 않는다. 2026-12에 호스팅에서 시험한 결과 `shufflecommunity.com`은 aiohttp와
   Chromium 모두 Cloudflare 보안 확인에 막혔고, 호스팅 여유 메모리도 약 170MB뿐이다. 다시 넣지 않는다.
 - 메모리 절약을 위해 인텐트는 `guilds`와 `dm_messages`만 쓰고 메시지 캐시는 끈다.
+- discord.py 2.7.1은 첫 연결이 실패하면 `self.ws`가 None이라 죽는다. `ShuffleBot.connect`가 다시 연결하므로 지우지 않는다.
 - 늦게 확인된 링크 코드는 더 최신 코드의 패널을 덮어쓰지 않고 DM만 보낸다.
 
 ## 안전감시단 도우미

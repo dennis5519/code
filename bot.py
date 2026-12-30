@@ -1066,6 +1066,23 @@ class ShuffleBot(commands.Bot):
         except discord.HTTPException as error:
             log.warning("명령어 목록 갱신 실패, 재시작하면 다시 맞춰집니다: %s", error)
 
+    async def connect(self, *, reconnect: bool = True) -> None:
+        """Keep trying when the very first connection fails.
+
+        discord.py 2.7 then reads `self.ws.sequence` while `self.ws` is still None, and the whole bot stops.
+        """
+        delay = 5
+        while True:
+            try:
+                return await super().connect(reconnect=reconnect)
+            except AttributeError as error:
+                if self.ws is not None or not reconnect or self.is_closed():
+                    raise
+                cause = type(error.__context__).__name__ if error.__context__ else "알 수 없음"
+                log.warning("디스코드 첫 연결 실패(%s). %d초 뒤 다시 연결합니다.", cause, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)
+
     async def close(self):
         self.poll.cancel()
         self.resolve_links.cancel()
