@@ -20,6 +20,7 @@ MAX_SHEET_BYTES = 15 * 1024 * 1024
 MAX_NUMBERS = 50
 MAX_SHOWN = 8  # 번호 하나에 보여 줄 답의 수. 판단은 모든 답으로 한다.
 NORMAL = "정상작업진행"
+MORNING, AFTERNOON = f"오전 작업완료({NORMAL})", f"오후 작업완료({NORMAL})"  # 사용자가 정한 양식
 LINK_RE = re.compile(r"https://docs\.google\.com/spreadsheets/d/([\w-]{20,100})")
 DAY_RE = re.compile(r"(?<![\d./-])(\d{1,2})\s*(?:[/.-]|월)\s*(\d{1,2})(?![\d/-])\s*일?")
 WORDS_RE = re.compile(
@@ -253,12 +254,10 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
     return messages
 
 
-def fill_roster(query: ZoneQuery, result: dict, name: str, status: str) -> tuple[str, int]:
-    """Put the status under the roster lines that have none. With a known name, only under that person's lines."""
-    rows = roster_rows(query.lines)
-    mine = [row for row in rows if name and name in row[1]]
+def fill_roster(query: ZoneQuery, result: dict, status: str) -> tuple[str, int]:
+    """Put the status under every roster line that has none and whose numbers are all normal."""
     lines, count = list(query.lines), 0
-    for at, _, numbers, done in reversed(mine or rows):
+    for at, _, numbers, done in reversed(roster_rows(query.lines)):
         if not done and all(is_normal(result, number) for number in numbers):
             lines.insert(at + 1, status)
             count += 1
@@ -266,7 +265,7 @@ def fill_roster(query: ZoneQuery, result: dict, name: str, status: str) -> tuple
 
 
 class RosterView(discord.ui.View):
-    """The sheet only tells whether work goes on. That a check is finished is for the person to say."""
+    """The sheet only tells whether work goes on, so the person can change what is written about finishing."""
 
     def __init__(self, user_id: int, make):
         super().__init__(timeout=3600)
@@ -280,11 +279,11 @@ class RosterView(discord.ui.View):
 
     @discord.ui.button(label="오전 완료로", emoji="☀️")
     async def morning(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.change(interaction, f"오전 작업완료 ({NORMAL})")
+        await self.change(interaction, MORNING)
 
     @discord.ui.button(label="오후 완료로", emoji="🌙")
     async def afternoon(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.change(interaction, f"오후 작업완료 ({NORMAL})")
+        await self.change(interaction, AFTERNOON)
 
     @discord.ui.button(label="정상작업진행만", emoji="↩️")
     async def only(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -359,14 +358,17 @@ async def answer_zone(bot, message: discord.Message) -> bool:
         await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
     if not query.lines:
         return True
-    name = safety.members().get(user_id, "").replace("JK", "").strip()
 
     def make(status: str) -> str:
-        return "```\n" + fill_roster(query, result, name, status)[0].replace("`", "'") + "\n```"
+        return "```\n" + fill_roster(query, result, status)[0].replace("`", "'") + "\n```"
 
-    if fill_roster(query, result, name, NORMAL)[1]:
-        if len(make(f"오전 작업완료 ({NORMAL})")) > 2000:
+    # 아직 오지 않은 날의 일은 완료라고 쓰지 않는다.
+    status = NORMAL if query.day > today_kst().date() else MORNING
+    if fill_roster(query, result, status)[1]:
+        if len(make(MORNING)) > 2000:
             raise SafetyError("명단이 길어서 채운 글을 보낼 수 없습니다. 둘로 나눠서 보내 주세요.")
         view = RosterView(user_id, make)
-        view.message = await message.channel.send(make(NORMAL), view=view)
+        view.message = await message.channel.send(make(status), view=view)
+    elif not all(done for *_, done in roster_rows(query.lines)):
+        await message.channel.send("✏️ 정상으로 확인된 번호가 없어서 양식은 채우지 않았습니다.")
     return True

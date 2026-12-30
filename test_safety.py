@@ -2231,11 +2231,11 @@ class GrayZoneTests(ProgressBase):
         good["found"]["199"] = ["전일 작업 취소"]
         # 한 줄에 번호가 둘이면 둘 다 정상일 때만 채운다.
         for line, count in (("가나다 194, 222(그레이존)", 1), ("가나다 194, 199(그레이존)", 0), ("가나다 194 500(그레이존)", 0)):
-            self.assertEqual(safety_zone.fill_roster(safety_zone.zone_query(line, self.DAY), good, "", "완료")[1], count, line)
+            self.assertEqual(safety_zone.fill_roster(safety_zone.zone_query(line, self.DAY), good, "완료")[1], count, line)
         query = safety_zone.zone_query("12/27 명단\n가나다 194(그레이존)\nP4L 라마 222(그레이존)", self.DAY)
         self.assertEqual((query.day, query.numbers, query.unread), (date(2026, 12, 27), [194], ["P4L 라마 222(그레이존)"]))
         self.assertIn("번호를 읽지 못한 줄\n> P4L 라마 222", safety_zone.zone_text(query, good)[0])
-        self.assertEqual(safety_zone.fill_roster(query, good, "", "완료")[1], 1)
+        self.assertEqual(safety_zone.fill_roster(query, good, "완료")[1], 1)
         started = time.monotonic()
         for line in ("가나다 " + "1" * 3000, "가" * 3000, "가나다 " + "1 , " * 900, " " * 3000, "그레이존 " + "9" * 3000):
             safety_zone.zone_query(line, self.DAY)
@@ -2307,13 +2307,11 @@ class GrayZoneTests(ProgressBase):
         self.assertEqual(query.numbers, [194, 199, 222])
         ok = ["정상 작업 진행 · 가나"]
         found = {"tabs": ["현황"], "form": True, "found": {"194": ["보류"], "199": ok, "222": ok}}
-        self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
+        self.assertEqual(safety_zone.fill_roster(query, found, "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
         found["found"]["194"] = ok
-        self.assertEqual(safety_zone.fill_roster(query, found, "", "정상작업진행")[1], 2)
-        # 이름을 등록한 사람은 자기 줄만 채운다.
-        self.assertEqual(safety_zone.fill_roster(query, found, "한사람", "정상작업진행"), (ROSTER + "\n정상작업진행", 1))
+        self.assertEqual(safety_zone.fill_roster(query, found, "정상작업진행")[1], 2)
         done = safety_zone.zone_query(ROSTER.replace("222(그레이존,천장속", "222(그레이존) 완료"), self.DAY)
-        self.assertEqual(safety_zone.fill_roster(done, found, "한사람", "정상작업진행")[1], 0)
+        self.assertEqual(safety_zone.fill_roster(done, found, "정상작업진행")[1], 1)
         text, = safety_zone.zone_text(safety_zone.ZoneQuery(self.DAY, [194, 222, 500]), found)
         self.assertIn("**194번**　✅", text)
         self.assertIn("**500번**　시트에 없습니다", text)
@@ -2354,11 +2352,27 @@ class GrayZoneTests(ProgressBase):
             message = make_message(ROSTER)
             await safety_zone.answer_zone(client, message)
             view = message.channel.send.await_args.kwargs["view"]
-            self.assertEqual(message.channel.send.await_args.args[0], f"```\n{ROSTER}\n정상작업진행\n```")
+            self.assertEqual(message.channel.send.await_args.args[0], f"```\n{ROSTER}\n오전 작업완료(정상작업진행)\n```")
             interaction = make_interaction(self.assistant)
-            await view.morning.callback(interaction)
-            self.assertIn("오전 작업완료 (정상작업진행)\n```", interaction.response.edit_message.await_args.kwargs["content"])
+            await view.afternoon.callback(interaction)
+            self.assertIn("오후 작업완료(정상작업진행)\n```", interaction.response.edit_message.await_args.kwargs["content"])
+            # 날마다 다른 양식: 정상인 줄마다 바로 밑에 쓰고 나머지는 그대로 둔다.
+            form = "P4L\n\n가나다 194 (그레이존, 천장 속)\n라마바 222 (그레이존, DS)\n사아자 500 (그레이존)\n차카타 222 (그레이존)"
+            message = make_message(form)
+            await safety_zone.answer_zone(client, message)
+            self.assertEqual(message.channel.send.await_args.args[0], (
+                "```\nP4L\n\n가나다 194 (그레이존, 천장 속)\n라마바 222 (그레이존, DS)\n오전 작업완료(정상작업진행)\n"
+                "사아자 500 (그레이존)\n차카타 222 (그레이존)\n오전 작업완료(정상작업진행)\n```"
+            ))
+            message = make_message("P4L\n가나다 194 (그레이존)")
+            await safety_zone.answer_zone(client, message)
+            self.assertIn("채우지 않았습니다", message.channel.send.await_args.args[0])
             self.assertFalse(await safety_zone.answer_zone(client, make_message("7F 대차 보양 터짐")))
+        with patch("safety_zone.today_kst", return_value=self.at(27)):
+            message = make_message("12/28\n가나다 222 (그레이존)")
+            await safety_zone.answer_zone(client, message)
+            self.assertTrue(message.channel.send.await_args.args[0].endswith("(그레이존)\n정상작업진행\n```"))
+        with patch("safety_zone.today_kst", return_value=self.at(28)):
             client.is_admin_id = lambda user_id: False
             with self.assertRaisesRegex(SafetyError, "관리자만"):
                 await safety_zone.answer_zone(client, make_message(link))
