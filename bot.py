@@ -977,6 +977,7 @@ class ShuffleBot(commands.Bot):
         self.code_enabled = True  # 실제 값은 setup_hook에서 읽는다. 저장된 값이 없으면 꺼짐이다.
         self.hidden_commands: list = []
         self.startup_backfill_task: asyncio.Task | None = None
+        self.sync_task: asyncio.Task | None = None
         self.dm_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.dm_workers: list[asyncio.Task] = []
         self.delivery_lock = asyncio.Lock()
@@ -1014,8 +1015,8 @@ class ShuffleBot(commands.Bot):
         self.add_view(SafetyReplyView(self))
         self.add_view(JournalRestoreView(self))
         self.add_view(ScanGoneView())
-        synced_commands = await self.tree.sync()
-        log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(synced_commands))
+        # 등록이 늦어지거나 거절되어도 봇은 바로 온라인이 되어야 한다.
+        self.sync_task = asyncio.create_task(self.sync_commands(), name="sync-commands")
         self.poll.change_interval(seconds=POLL_INTERVAL_SECONDS)
         if self.code_enabled:
             self.poll.start()
@@ -1025,6 +1026,13 @@ class ShuffleBot(commands.Bot):
         self.refresh_panel.start()
         self.safety_alerts.start()
         self.keep_backups.start()
+
+    async def sync_commands(self) -> None:
+        """Register the slash commands. After many restarts Discord may make this wait for a long time."""
+        try:
+            log.info("슬래시 명령어 %s개를 Discord에 등록했습니다.", len(await self.tree.sync()))
+        except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+            log.warning("슬래시 명령어 등록 실패, DM 기능은 그대로 됩니다: %s", error)
 
     def show_code_commands(self, visible: bool) -> None:
         if visible:
@@ -1094,6 +1102,8 @@ class ShuffleBot(commands.Bot):
         self.refresh_panel.cancel()
         self.safety_alerts.cancel()
         self.keep_backups.cancel()
+        if self.sync_task:
+            self.sync_task.cancel()
         if self.startup_backfill_task and not self.startup_backfill_task.done():
             self.startup_backfill_task.cancel()
             await asyncio.gather(self.startup_backfill_task, return_exceptions=True)

@@ -861,6 +861,25 @@ class FirstConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(10, [call.args[0] for call in sleep.await_args_list])
         self.assertTrue(any("첫 연결 실패(OSError)" in line for line in logs.output))
 
+    async def test_slow_or_refused_command_sync_does_not_keep_the_bot_offline(self):
+        async def never():
+            await asyncio.Event().wait()
+
+        refused = discord.Forbidden(SimpleNamespace(status=403, reason=""), "거절")
+        for sync in (never, AsyncMock(side_effect=refused)):
+            client = ShuffleBot()
+            client.tree.sync = sync
+            loops = ("refresh_panel", "safety_alerts", "keep_backups", "poll", "resolve_links")
+            with patch("bot.DATABASE_PATH", Path(":memory:")), patch.multiple(
+                client, **{name: SimpleNamespace(start=lambda: None, cancel=lambda: None, change_interval=lambda **_: None)
+                           for name in loops}
+            ):
+                await asyncio.wait_for(client.setup_hook(), 5)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertIsNone(client.sync_task.exception() if client.sync_task.done() else None)
+                await client.close()
+
     async def test_other_errors_still_come_out(self):
         client = ShuffleBot()
         client.ws = object()
