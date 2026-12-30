@@ -376,8 +376,8 @@ def missing_query(text: str, today: date) -> ZoneQuery | None:
     return zone_query(f"그레이존 {rest}", today)
 
 
-def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
-    """(messages, text to paste into the chat). Names people, so only what the sheet shows is called missing."""
+def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str, str]:
+    """(messages, text to paste into the chat, whether everything is in). Names people, so only what the sheet shows is called missing."""
     def plain(value: str) -> str:
         return discord.utils.escape_markdown(value or "이름 없음")
 
@@ -427,9 +427,10 @@ def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
         else:
             label = plain(", ".join(names))
         gone = [half for half in due if not spots[half]]
-        if spots["기타"] and gone:
-            why = "전일 취소로 입력" if any(off for *_, off in spots["기타"]) else "다른 날이나 모르는 시각에 입력"
-            unsure.append(f"> **{number}번** {label} · {why}")
+        if gone and any(off for *_, off in spots["기타"]):  # 종일 취소는 한 번만 등록해도 오전과 오후가 다 된 것이다.
+            done.setdefault(f"{label} · 전일 취소로 등록", []).append(number)
+        elif spots["기타"] and gone:
+            unsure.append(f"> **{number}번** {label} · 다른 날이나 모르는 시각에 입력")
         elif gone:
             shown = [
                 f"{half} ❌" if half in gone else f"{half} ✅ {spots[half][-1][0][11:]}" if spots[half] else f"{half} 아직"
@@ -485,7 +486,22 @@ def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
                 messages.append("")
             messages[-1] += ("\n" if messages[-1] else "") + piece.removeprefix("" if messages[-1] else "\n")
     text = f"{query.day.month}/{query.day.day} 그레이존 입력 누락\n" + "\n".join(paste) if paste else ""
-    return messages, text
+    left = len(asked) - count
+    halves_due = "·".join(due)
+    if left:
+        verdict = (
+            f"## {'❌ 아직 전체 등록 안 됨' if missed or partly else '⚠️ 직접 확인 필요'}\n"
+            f"{len(asked)}개 중 **{count}개 완료** · **{left}개 남음**"
+        )
+    elif not query.numbers:  # 담당 명단이 없으면 전체가 몇 개인지 모른다.
+        verdict = "## 🔎 찾은 누락 없음\n전체 등록 완료인지는 담당 명단을 보내야 알 수 있습니다."
+    elif query.unread:
+        verdict = f"## ⚠️ 직접 확인 필요\n읽은 {count}개는 모두 완료 · 번호를 읽지 못한 줄이 있습니다."
+    else:
+        what = "담당 그레이존 전체" if query.lines else "물어본 번호 모두"
+        verdict = f"## ✅ {what} {'오전 ' if early else ''}등록 완료\n**{count}개** 모두 {halves_due} 등록됨"
+        verdict += "\n-# 오후 등록은 낮 12시 뒤에 다시 확인해 주세요." if early else ""
+    return messages, text, verdict
 
 
 async def missing_answer(bot, query: ZoneQuery) -> list[str]:
@@ -496,10 +512,10 @@ async def missing_answer(bot, query: ZoneQuery) -> list[str]:
     result = await read_sheet(await download(bot.safety.session, sheet), query.day, [], TEAM)
     if not result["form"]:
         raise SafetyError("설문지 응답 시트에서 번호와 소속 칸을 찾지 못해 누락을 확인할 수 없습니다.")
-    messages, paste = missing_text(query, result, now)
+    messages, paste, verdict = missing_text(query, result, now)
     if paste and len(paste) < 1900:
         messages.append("```\n" + paste.replace("`", "'") + "\n```")
-    return messages
+    return [*messages, verdict]  # 전체 완료인지는 늘 맨 밑에 따로 보여 준다.
 
 
 def fill_roster(query: ZoneQuery, result: dict, status: str) -> tuple[str, int]:

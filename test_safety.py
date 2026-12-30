@@ -2358,31 +2358,51 @@ class GrayZoneTests(ProgressBase):
         )
         self.assertNotIn("남의이름", json.dumps(result, ensure_ascii=False))
         night = datetime(2026, 12, 28, 19, 50)
-        (text,), paste = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), result, night)
+        (text,), paste, verdict = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), result, night)
         for part in (
-            "한쪽 빠짐 **3개** · ❌ 입력 없음 **1개** · ✅ 완료 **1개** · ⚠️ 확인 **1개**",
+            "한쪽 빠짐 **3개** · ❌ 입력 없음 **1개** · ✅ 완료 **2개**",
             "> **197번** 이나 · 오전 ✅ 11:59 · 오후 ❌", "> **210번** 박다 · 오전 ❌ · 오후 ✅ 13:00", "> **92번** · 최근 입력 한바 12/27",
-            "> **215번** 최라 · 전일 취소로 입력", "> 김가 · 192", "> 정마 · 모름", "담당이 아닐 수 있음): 300", "아무도 없음: 77",
+            "> 최라 · 전일 취소로 등록 · 215", "> 김가 · 192", "> 정마 · 모름", "담당이 아닐 수 있음): 300", "아무도 없음: 77",
         ):
             self.assertIn(part, text)
         self.assertEqual(text.count("**") % 2, 0)
         self.assertEqual(paste, "12/28 그레이존 입력 누락\n92번 오전·오후\n197번 오후 (이나)\n210번 오전 (박다)\n211번 오전 (박다)")
+        self.assertEqual(verdict, "## ❌ 아직 전체 등록 안 됨\n6개 중 **2개 완료** · **4개 남음**")
         # 오전에는 오후 것을 누락이라고 하지 않는다.
-        (text,), paste = safety_zone.missing_text(safety_zone.ZoneQuery(self.DAY, [197]), result, datetime(2026, 12, 28, 11, 59))
+        (text,), paste, verdict = safety_zone.missing_text(safety_zone.ZoneQuery(self.DAY, [197]), result, datetime(2026, 12, 28, 11, 59))
         self.assertIn("✅ 완료 **1개**", text)
         self.assertEqual(paste, "")
+        self.assertIn("## ✅ 물어본 번호 모두 오전 등록 완료\n**1개** 모두 오전 등록됨\n-# 오후", verdict)
         # 명단이 있으면 담당자 이름으로, 대신 입력한 사람도 알 수 있게
         roster = "누락 12/28\nP4L\n\n김가 192 (그레이존, 천장 속)\n오전 오후 완료\n강사 197 (그레이존, DS)\n윤아 93 (그레이존)"
-        (text,), paste = safety_zone.missing_text(safety_zone.missing_query(roster, self.DAY), result, night)
+        (text,), paste, verdict = safety_zone.missing_text(safety_zone.missing_query(roster, self.DAY), result, night)
         self.assertIn("> **197번** 강사 담당 · 이나 입력 · 오전 ✅ 11:59 · 오후 ❌", text)
         self.assertIn("> 윤아 · **93번**", text)
         self.assertIn("명단에 없는 번호로 들어온 입력", text)
         self.assertIn("윤아 93번 오전·오후\n197번 오후 (강사)", paste)
         many = self.entries(*(((28, 9), "가" * 20 + str(n), n, ok, us) for n in range(100, 400)))
-        texts, _ = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), many, night)
+        texts, *_ = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), many, night)
         self.assertLessEqual(max(map(len, texts)), 1901)
         for number in range(100, 400):
             self.assertIn(f"**{number}번**", "\n".join(texts))
+
+    def test_verdict_at_the_bottom(self):
+        ok, us, night = "정상 작업 진행", "제이케이이앤에스", datetime(2026, 12, 28, 20)
+        full = self.entries(*(((28, hour), "다른이", number, ok, us) for hour in (9, 15) for number in (38, 43)))
+
+        def verdict(text, result=full):
+            return safety_zone.missing_text(safety_zone.missing_query(text, self.DAY), result, night)
+
+        roster = "12/28 그레이존\n김가 38\n이나 43"
+        (text,), paste, last = verdict(roster)
+        self.assertEqual((paste, last), ("", "## ✅ 담당 그레이존 전체 등록 완료\n**2개** 모두 오전·오후 등록됨"))  # 대신 입력해도 완료
+        self.assertIn("> 김가 담당 · 다른이 입력 · 38", text)
+        self.assertIn("❌ 아직 전체 등록 안 됨\n3개 중 **2개 완료** · **1개 남음**", verdict(roster + "\n박다 51")[2])
+        self.assertIn("⚠️ 직접 확인 필요", verdict(roster + "\n박다 5B1")[2])
+        self.assertIn("찾은 누락 없음", verdict("누락")[2])
+        odd = self.entries(((28, 9), "가", 38, ok, us))
+        odd["entries"][0][2] = ""
+        self.assertIn("⚠️ 직접 확인 필요\n1개 중 **0개 완료**", verdict("누락 38", odd)[2])
 
     def test_missing_question_is_not_a_memo(self):
         day = lambda text: getattr(safety_zone.missing_query(text, self.DAY), "day", None)
@@ -2411,7 +2431,7 @@ class GrayZoneTests(ProgressBase):
             *(((28, hour), name, number, ok, us) for hour in (9, 15) for name, number in (("이다라", 43), ("이다라", 192), ("박마", 10))),
             ((28, 9), "박마", 197, ok, us), ((28, 9), "김가나", 39, ok, us),
         )
-        (text,), paste = safety_zone.missing_text(query, result, datetime(2026, 12, 28, 20))
+        (text,), paste, verdict = safety_zone.missing_text(query, result, datetime(2026, 12, 28, 20))
         for part in ("한쪽 빠짐 **1개** · ❌ 입력 없음 **3개** · ✅ 완료 **3개**", "> 김가나 · **38, 61, 62번**",
                      "> **197번** 박마 · 오전 ✅ 09:00 · 오후 ❌", "> 이다라 · 43, 192", "> 김가나 · 39번"):
             self.assertIn(part, text)
@@ -2441,6 +2461,7 @@ class GrayZoneTests(ProgressBase):
             self.assertTrue(await safety_zone.answer_zone(client, message))
             texts = [call.args[0] for call in message.channel.send.await_args_list]
             self.assertIn("**192번** 김가 · 오전 ✅ 09:00 · 오후 ❌", texts[0])
+            self.assertTrue(texts[-1].startswith("## ❌ 아직"))
             self.assertEqual(texts[1], "```\n12/28 그레이존 입력 누락\n192번 오후 (김가)\n```")
             message = make_message("♧ 2026.12.28 그레이존\n\n■P3L\n\n김가 192\n이나 38")
             self.assertTrue(await safety_zone.answer_zone(client, message))
