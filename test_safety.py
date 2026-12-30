@@ -2375,9 +2375,9 @@ class GrayZoneTests(ProgressBase):
         roster = "누락 12/28\nP4L\n\n김가 192 (그레이존, 천장 속)\n오전 오후 완료\n강사 197 (그레이존, DS)\n윤아 93 (그레이존)"
         (text,), paste = safety_zone.missing_text(safety_zone.missing_query(roster, self.DAY), result, night)
         self.assertIn("> **197번** 강사 담당 · 이나 입력 · 오전 ✅ 11:59 · 오후 ❌", text)
-        self.assertIn("> **93번** · 윤아", text)
+        self.assertIn("> 윤아 · **93번**", text)
         self.assertIn("명단에 없는 번호로 들어온 입력", text)
-        self.assertIn("197번 오후 (강사)\n93번 오전·오후 (윤아)", paste)
+        self.assertIn("윤아 93번 오전·오후\n197번 오후 (강사)", paste)
         many = self.entries(*(((28, 9), "가" * 20 + str(n), n, ok, us) for n in range(100, 400)))
         texts, _ = safety_zone.missing_text(safety_zone.missing_query("누락", self.DAY), many, night)
         self.assertLessEqual(max(map(len, texts)), 1901)
@@ -2393,6 +2393,38 @@ class GrayZoneTests(ProgressBase):
         self.assertEqual(numbers("누락 12/27 92 93 197~199"), [92, 93, 197, 198, 199])
         for text in ("누락 볼트 3개", "안전고리 체결 누락", "누락된 안전난간", "P4L 7F 누락", "12/28 222", "누락방지망 미설치"):
             self.assertIsNone(safety_zone.missing_query(text, self.DAY), text)
+
+    PLAIN = (
+        "♧ 2026.12.28 그레이존\n\n■평택 FAB Retrofit 2차\n\n■P3L - 사외\n\n김가나 38\n이다라 43\n김가나 61, 62\n\n\nP4L\n\n"
+        "이다라 192\n박마 197\nP2L\n박마 10\n\n확인\n"
+    )
+
+    def test_plain_roster_with_names_and_numbers(self):
+        later = date(2026, 12, 30)
+        for text in (self.PLAIN, "누락\n" + self.PLAIN):
+            query = safety_zone.missing_query(text, later) or safety_zone.zone_query(text, later)
+            self.assertEqual((query.day, query.numbers, query.unread), (self.DAY, [38, 43, 61, 62, 192, 197, 10], []))
+        self.assertIsNone(safety_zone.missing_query(self.PLAIN, later))
+        ok, us = "정상 작업 진행", "제이케이이앤에스"
+        result = self.entries(
+            *(((28, hour), name, number, ok, us) for hour in (9, 15) for name, number in (("이다라", 43), ("이다라", 192), ("박마", 10))),
+            ((28, 9), "박마", 197, ok, us), ((28, 9), "김가나", 39, ok, us),
+        )
+        (text,), paste = safety_zone.missing_text(query, result, datetime(2026, 12, 28, 20))
+        for part in ("한쪽 빠짐 **1개** · ❌ 입력 없음 **3개** · ✅ 완료 **3개**", "> 김가나 · **38, 61, 62번**",
+                     "> **197번** 박마 · 오전 ✅ 09:00 · 오후 ❌", "> 이다라 · 43, 192", "> 김가나 · 39번"):
+            self.assertIn(part, text)
+        self.assertEqual(paste, "12/28 그레이존 입력 누락\n김가나 38, 61, 62번 오전·오후\n197번 오후 (박마)")
+        # 평소처럼 보내면 정상인 줄 밑에 완료를 쓴다.
+        normal = {"form": True, "found": {str(number): [ok] for number in (43, 62, 192, 197)}}
+        filled, count = safety_zone.fill_roster(safety_zone.zone_query(self.PLAIN, later), normal, safety_zone.MORNING)
+        self.assertEqual(count, 3)
+        self.assertIn(f"박마 197\n{safety_zone.MORNING}\nP2L\n박마 10\n\n확인", filled)
+        self.assertEqual(safety_zone.zone_query("그레이존 근처 정리\n대차 2\n안전고리 체결 3", later), None)
+        self.assertIsNone(safety_zone.zone_query("P4L 7F\n대차 2\n사다리 3", later))
+        self.assertEqual(safety_zone.zone_query("그레이존\n김가 12\n박다 13\n이나 3B8", later).unread, ["이나 3B8"])
+        self.assertEqual(safety_zone.pick_day("2026.12.28 222", later)[0], self.DAY)
+        self.assertEqual(safety_zone.zone_query("그레이존 2026.13.40 222", later), None)
 
     async def test_missing_through_the_bot(self):
         header = ["타임스탬프", "이름", "TBM 넘버", "작업 진행/취소여부", "소속"]
@@ -2436,10 +2468,12 @@ class GrayZoneTests(ProgressBase):
             safety_zone.zone_query("그레이존 " + " ".join(map(str, range(100, 151))), self.DAY)
 
     def test_the_day_is_never_guessed_wrong(self):
+        query = safety_zone.zone_query("그레이존 2026-12-27 72", self.DAY)
+        self.assertEqual((query.day, query.numbers), (date(2026, 12, 27), [72]))
         for text in ("그레이존 12.27 72", "그레이존 12-27 72", "그레이존 1227 72", "12/27 72", "12월27일 72번", "어제 72"):
             query = safety_zone.zone_query(text, self.DAY)
             self.assertEqual((query.day, query.numbers), (date(2026, 12, 27), [72]), text)
-        for text in ("그레이존 13/45 72", "그레이존 12/27 12/28 72", "그레이존 12/2772", "그레이존 9999 72", "그레이존 2026-12-27 72"):
+        for text in ("그레이존 13/45 72", "그레이존 12/27 12/28 72", "그레이존 12/2772", "그레이존 9999 72", ):
             self.assertIsNone(safety_zone.zone_query(text, self.DAY), text)
 
     def test_questions_and_memos_are_told_apart(self):

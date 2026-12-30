@@ -19,7 +19,7 @@ log = logging.getLogger("safety")
 
 SHEET_SETTING = "grayzone_sheet"
 MAX_SHEET_BYTES = 15 * 1024 * 1024
-MAX_NUMBERS = 50
+MAX_NUMBERS, MAX_ROSTER = 50, 150
 MAX_LINKS, SHOWN_LINKS = 30, 5  # 답이 다른 번호의 줄마다 거는 링크: 전체와 번호 하나에
 LINK_SECONDS = 8  # 링크를 준비하는 데 쓰는 시간. 넘으면 링크 없이 답한다.
 TAB_CACHE_SECONDS = 3600
@@ -30,6 +30,7 @@ NORMAL = "정상작업진행"
 MORNING, AFTERNOON = f"오전 작업완료({NORMAL})", f"오후 작업완료({NORMAL})"  # 사용자가 정한 양식
 LINK_RE = re.compile(r"https://docs\.google\.com/spreadsheets/d/([\w-]{20,100})")
 DAY_RE = re.compile(r"(?<![\d./-])(\d{1,2})\s*(?:[/.-]|월)\s*(\d{1,2})(?![\d/-])\s*일?")
+FULL_DAY_RE = re.compile(r"(?<!\d)(20\d{2})\s*[./년-]\s*(\d{1,2})\s*[./월-]\s*(\d{1,2})(?!\d)\s*일?")  # "2026.12.30"
 WORDS_RE = re.compile(
     r"그레이존|오늘|어제|내일|정상|작업|진행|완료|상태|확인|여부|아닌지|인지|이야|야|맞아|맞나|알려|봐|줘|좀|번|은|는|이|의|[,·?.!~]"
 )
@@ -37,6 +38,9 @@ RANGE_RE = re.compile(r"(?<!\d)(\d{1,4})\s*번?\s*[~∼～]\s*(\d{1,4})(?!\d)") 
 ITEM_RE = re.compile(r"\s*(\d{1,2})[.)]\s+(?=\d)")  # "1. 72"의 앞 순번
 # "홍길동 194(그레이존,천장속)". 한 줄에 번호가 여러 개일 수 있다.
 ROSTER_RE = re.compile(r"\s*([^\d]*[^\d\s])\s*(\d[\d\s,·번]*)\(?[^\d]*")
+
+# "홍길동 38"처럼 이름과 번호만 있는 명단. 제목에 그레이존이 있을 때만 명단으로 본다.
+PLAIN_RE = re.compile(r"\s*([가-힣]{2,5}(?:\s?(?:대원|조장|반장|님))?)\s+(\d{1,4}(?:[\s,·번]+\d{1,4})*)\s*번?\s*(?:\([^()]*\))?\s*")
 
 
 @dataclass
@@ -49,6 +53,11 @@ class ZoneQuery:
 
 def pick_day(text: str, today: date) -> tuple[date | None, str]:
     """Take the day out of the text. The year is the one that puts the day nearest to today."""
+    if match := FULL_DAY_RE.search(text):
+        try:
+            return date(*map(int, match.groups())), text[:match.start()] + " " + text[match.end():]
+        except ValueError:
+            return None, text
     if match := DAY_RE.search(text):
         days = []
         for year in (today.year - 1, today.year, today.year + 1):
@@ -64,6 +73,10 @@ def pick_day(text: str, today: date) -> tuple[date | None, str]:
     return None, text
 
 
+def drop_day(text: str) -> str:
+    return DAY_RE.sub(" ", FULL_DAY_RE.sub(" ", text))
+
+
 def roster_rows(lines: list[str]) -> list[tuple[int, str, list[int], bool]]:
     """(line, name, numbers, already has a status) for every roster line."""
     rows = []
@@ -73,20 +86,24 @@ def roster_rows(lines: list[str]) -> list[tuple[int, str, list[int], bool]]:
             numbers = re.findall(r"\d+", match[2])
             if max(map(len, numbers)) <= 4:
                 rows.append((at, match[1], list(map(int, numbers))))
+    if not rows and re.search(r"그레이존|누락", "\n".join(lines)):
+        plain = [(at, PLAIN_RE.fullmatch(line[:200])) for at, line in enumerate(lines)]
+        rows = [(at, match[1], list(map(int, re.findall(r"\d+", match[2])))) for at, match in plain if match]
+        rows = rows if len(rows) > 1 else []  # 한 줄뿐이면 메모일 수 있다.
     starts = {at for at, _, _ in rows}
     result = []
     for at, name, numbers in rows:
         below = lines[at + 1].strip() if at + 1 < len(lines) else ""
         inline = lines[at].rpartition(")")[2].strip() if ")" in lines[at] else ""
-        waiting = not below or at + 1 in starts or below.startswith("■") or "그레이존" in below
+        waiting = not below or at + 1 in starts or "그레이존" in below or re.match(r"■|[A-Z]\d", below)
         result.append((at, name, numbers, bool(inline) or not waiting))
     return result
 
 
-def check_size(numbers) -> list[int]:
+def check_size(numbers, limit: int = MAX_NUMBERS) -> list[int]:
     numbers = list(dict.fromkeys(numbers))
-    if len(numbers) > MAX_NUMBERS:
-        raise SafetyError(f"번호는 한 번에 {MAX_NUMBERS}개까지 찾습니다. 나눠서 보내 주세요.")
+    if len(numbers) > limit:
+        raise SafetyError(f"번호는 한 번에 {limit}개까지 찾습니다. 나눠서 보내 주세요.")
     return numbers
 
 
@@ -118,8 +135,11 @@ def zone_query(text: str, today: date) -> ZoneQuery | None:
     if rows := roster_rows(lines):
         others = [line for at, line in enumerate(lines) if at not in {row[0] for row in rows}]
         day, _ = pick_day("\n".join(others), today)
-        unread = [line.strip() for line in others if "그레이존" in line and re.search(r"\d", DAY_RE.sub("", line))]
-        return ZoneQuery(day or today, check_size(number for row in rows for number in row[2]), lines, unread)
+        unread = [
+            line.strip() for line in others
+            if ("그레이존" in line or re.match(r"\s*[가-힣]{2,5}\s*\d", line)) and re.search(r"\d", drop_day(line))
+        ]
+        return ZoneQuery(day or today, check_size((number for row in rows for number in row[2]), MAX_ROSTER), lines, unread)
     if len(text) > 600:
         return None
     day, rest = pick_day("\n".join(drop_item_marks(lines)), today)
@@ -337,18 +357,16 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
 
 def missing_query(text: str, today: date) -> ZoneQuery | None:
     """Understand "누락", "누락 12/29", "누락 92 93" or "누락" on top of a pasted roster. A memo that only starts with 누락 isn't one."""
-    first, _, below = text.strip().removeprefix("/").partition("\n")
+    text = text.strip().removeprefix("/")
+    first, _, below = text.partition("\n")
     match = re.match(r"(?:그레이존\s*)?(?:입력\s*)?누락(?=$|[\s\d?!.])", first.strip())
     if not match:
         return None
-    if roster_rows(below.splitlines()):
-        first = re.sub(r"그레이존", " ", first)  # 첫 줄은 명단이 아니다.
-        day, _ = pick_day(first, today)
-        query = zone_query(below, today)
-        return ZoneQuery(day or query.day, query.numbers, query.lines, query.unread)
+    if roster_rows(text.splitlines()):
+        return zone_query(text, today)
     rest = f"{first[match.end():]}\n{below}"
     rest = re.sub(r"해\s*(?:줘|주세요)|주세요|누구|사람|대원", " ", rest)
-    if not WORDS_RE.sub(" ", DAY_RE.sub(" ", rest)).strip():
+    if not WORDS_RE.sub(" ", drop_day(rest)).strip():
         return ZoneQuery(pick_day(rest, today)[0] or today, [])
     return zone_query(f"그레이존 {rest}", today)
 
@@ -384,14 +402,19 @@ def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
     asked = query.numbers or sorted(set(halves) | (others & set(recent)))
 
     partly, nothing, unsure, done, paste = [], [], [], {}, []
+    absent: dict[str, list[int]] = {}  # 명단의 담당자마다 입력이 없는 번호
+    missed = 0
     for number in asked:
         spots = halves.get(number)
         who = ", ".join(owners.get(number, []))
         if not spots:
+            missed += 1
+            if who:
+                absent.setdefault(who, []).append(number)
+                continue
             seen = recent.get(number)
-            hint = who and plain(who) or (seen and f"최근 입력 {plain(seen[1])} {seen[0]}") or ""
-            nothing.append(f"> **{number}번**" + (f" · {hint}" if hint else ""))
-            paste.append(f"{number}번 {'·'.join(due)}" + (f" ({who})" if who else ""))
+            nothing.append(f"> **{number}번**" + (f" · 최근 입력 {plain(seen[1])} {seen[0]}" if seen else ""))
+            paste.append(f"{number}번 {'·'.join(due)}")
             continue
         names = list(dict.fromkeys(name for half in spots.values() for _, name, _ in half))
         if owners.get(number) and not any(same(owner, name) for owner in owners[number] for name in names):
@@ -412,10 +435,12 @@ def missing_text(query: ZoneQuery, result: dict, now) -> tuple[list[str], str]:
         else:
             done.setdefault(label, []).append(number)
 
+    nothing = [f"> {plain(who)} · **{', '.join(map(str, numbers))}번**" for who, numbers in absent.items()] + nothing
+    paste = [f"{who} {', '.join(map(str, numbers))}번 {'·'.join(due)}" for who, numbers in absent.items()] + paste
     count = sum(map(len, done.values()))
     head = (
         f"### 📋 그레이존 누락 확인 · {day_label(day)}\n-# JK 입력만 · {now:%H:%M}에 읽은 시트 기준 · 낮 12시로 오전/오후 구분\n"
-        f"❌ 한쪽 빠짐 **{len(partly)}개** · ❌ 입력 없음 **{len(nothing)}개** · ✅ 완료 **{count}개**"
+        f"❌ 한쪽 빠짐 **{len(partly)}개** · ❌ 입력 없음 **{missed}개** · ✅ 완료 **{count}개**"
         + (f" · ⚠️ 확인 **{len(unsure)}개**" if unsure else "") + ("\n-# 아직 오전이라 오전 입력만 봤습니다." if early else "")
     )
     why = "" if query.numbers else "\n-# 최근 2주 안에 JK가 입력했고, 오늘은 다른 업체만 입력한 번호".replace("오늘", "이날")
