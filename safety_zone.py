@@ -356,13 +356,18 @@ def zone_text(query: ZoneQuery, result: dict) -> list[str]:
 
 
 def missing_query(text: str, today: date) -> ZoneQuery | None:
-    """Understand "누락", "누락 12/29", "누락 92 93" or "누락" on top of a pasted roster. A memo that only starts with 누락 isn't one."""
+    """Understand "누락", "누락 12/29", "누락 92 93" or "누락" on top of a pasted roster, and the daily "name number" roster as it is. A memo that only starts with 누락 isn't one."""
     text = text.strip().removeprefix("/")
     first, _, below = text.partition("\n")
     match = re.match(r"(?:그레이존\s*)?(?:입력\s*)?누락(?=$|[\s\d?!.])", first.strip())
+    lines = text.splitlines()
+    if not match and (rows := roster_rows(lines)) and not any("그레이존" in lines[at] for at, *_ in rows):
+        # 단톡방에 매일 올라오는 "이름 번호" 명단은 그대로 보내도 누락을 확인한다. 앞날 것은 정상작업만 본다.
+        query = zone_query(text, today)
+        return query if query and query.day <= today else None
     if not match:
         return None
-    if roster_rows(text.splitlines()):
+    if roster_rows(lines):
         return zone_query(text, today)
     rest = f"{first[match.end():]}\n{below}"
     rest = re.sub(r"해\s*(?:줘|주세요)|주세요|누구|사람|대원", " ", rest)

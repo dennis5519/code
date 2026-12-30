@@ -2402,9 +2402,10 @@ class GrayZoneTests(ProgressBase):
     def test_plain_roster_with_names_and_numbers(self):
         later = date(2026, 12, 30)
         for text in (self.PLAIN, "누락\n" + self.PLAIN):
-            query = safety_zone.missing_query(text, later) or safety_zone.zone_query(text, later)
+            query = safety_zone.missing_query(text, later)
             self.assertEqual((query.day, query.numbers, query.unread), (self.DAY, [38, 43, 61, 62, 192, 197, 10], []))
-        self.assertIsNone(safety_zone.missing_query(self.PLAIN, later))
+        self.assertIsNone(safety_zone.missing_query(self.PLAIN, date(2026, 12, 27)))  # 앞날의 명단
+        self.assertIsNone(safety_zone.missing_query("P4L\n김가 192 (그레이존, DS)\n이나 197 (그레이존)", later))
         ok, us = "정상 작업 진행", "제이케이이앤에스"
         result = self.entries(
             *(((28, hour), name, number, ok, us) for hour in (9, 15) for name, number in (("이다라", 43), ("이다라", 192), ("박마", 10))),
@@ -2441,6 +2442,9 @@ class GrayZoneTests(ProgressBase):
             texts = [call.args[0] for call in message.channel.send.await_args_list]
             self.assertIn("**192번** 김가 · 오전 ✅ 09:00 · 오후 ❌", texts[0])
             self.assertEqual(texts[1], "```\n12/28 그레이존 입력 누락\n192번 오후 (김가)\n```")
+            message = make_message("♧ 2026.12.28 그레이존\n\n■P3L\n\n김가 192\n이나 38")
+            self.assertTrue(await safety_zone.answer_zone(client, message))
+            self.assertIn("> 이나 · **38번**", message.channel.send.await_args_list[0].args[0])
             with self.assertRaisesRegex(SafetyError, "아직 오지 않은"):
                 await safety_zone.answer_zone(client, make_message("누락 12/29"))
             self.assertFalse(await safety_zone.answer_zone(client, make_message("누락 볼트 3개")))
