@@ -27,6 +27,7 @@ from safety import (  # noqa: E402  (.env를 먼저 읽어야 함)
     SafetyGuideView, SafetyReplyView, SearchView, open_journal, requested_find, requested_journal,
     requested_short,
     search_words, send_chunks,
+    web_app_answer,
 )
 from safety_zone import answer_zone, zone_command  # noqa: E402
 from startup import find_token, token_choices  # noqa: E402
@@ -1648,11 +1649,12 @@ class ShuffleBot(commands.Bot):
         text = "⚠️ 업무일지 보관 파일이 아니거나 파일이 손상되었습니다."
         if attachment.size <= MAX_BACKUP_BYTES:
             try:
-                days, count = self.safety.import_user(
-                    message.author.id, json.loads(await attachment.read()), admin=self.is_admin_id(message.author.id)
-                )
+                data = json.loads(await attachment.read())
+                days, count = self.safety.import_user(message.author.id, data, admin=self.is_admin_id(message.author.id))
+                skipped = len(data["entries"]) - count
                 text = (
-                    f"♻️ 업무일지 **{days}일치 {count}건**을 불러왔습니다. `업무일지`를 보내 확인해 주세요." if count
+                    f"♻️ 업무일지 **{days}일치 {count}건**을 불러왔습니다. `업무일지`를 보내 확인해 주세요."
+                    + (f"\n-# {skipped}건은 이미 일지가 있는 날짜라 넣지 않았습니다." if skipped > 0 else "") if count
                     else "새로 불러올 일지가 없습니다. 이미 일지가 있는 날짜는 덮어쓰지 않습니다."
                 )
             except (ValueError, KeyError, TypeError, AttributeError):
@@ -1741,6 +1743,12 @@ class ShuffleBot(commands.Bot):
             else:
                 text = "코드 알림은 관리자만 켜고 끌 수 있습니다."
             await message.channel.send(text)
+            return
+        web = None if message.attachments else web_app_answer(
+            self.safety, message.content, lambda: self.is_admin_id(message.author.id)
+        )
+        if web:
+            await message.channel.send(web)
             return
         day = None if message.attachments else requested_journal(message.content, datetime.now(KST))
         if day is not None:

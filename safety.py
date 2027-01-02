@@ -607,6 +607,7 @@ CONTACT_FIELDS = ("samsung", "checker", "leader")  # 위반자는 건마다 다�
 CONTACT_DAYS = 90
 BACKUP_FORMAT = "safety-journal-1"
 BACKUP_FILENAME = "journal_backup.json"
+WEB_APP_RE = re.compile(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[\w./-]*)?", re.IGNORECASE)  # 웹 업무일지 주소
 BACKUP_TEXT = (
     "🔒 **업무일지 자동 보관 파일**\n"
     "봇이 재시작되어 기록이 사라지면 이 파일로 자동으로 되살립니다. **이 메시지를 지우지 마세요.**\n"
@@ -1188,7 +1189,7 @@ class SafetyAssistant:
             "model": self.model_key(),
             "collected": self.collected(user_id),
             **({"place": {"day": today_kst().strftime("%Y-%m-%d"), **place}} if any(place.values()) else {}),
-            **({"members": [[member, name] for member, name in self.members().items()], "sheet": self.zone_sheet()} if admin else {}),
+            **({"members": [[member, name] for member, name in self.members().items()], "sheet": self.zone_sheet(), "web": self.web_app()} if admin else {}),
         }
 
     def import_user(self, user_id: int, data, own_file: bool = False, admin: bool = False) -> tuple[int, int]:
@@ -1237,6 +1238,9 @@ class SafetyAssistant:
         sheet = data.get("sheet", "") if admin and own_file else ""
         if sheet and not (isinstance(sheet, str) and re.fullmatch(r"[\w-]{20,100}", sheet)):
             raise ValueError("sheet")
+        web = data.get("web", "") if admin and own_file else ""
+        if web and not (isinstance(web, str) and WEB_APP_RE.fullmatch(web)):
+            raise ValueError("web")
         place = data.get("place") or {}
         location, contractor = one_line(place.get("location", ""), 60), one_line(place.get("contractor", ""), 80)
 
@@ -1270,6 +1274,8 @@ class SafetyAssistant:
             self.set_model(data["model"])
         if sheet and not self.zone_sheet():
             self.set_zone_sheet(sheet)
+        if web and self.setting("web_app") is None:  # 일부러 지운 주소("")는 되살리지 않는다.
+            self.set_web_app(web)
         self.fix_saved_endings()
         self.purge_old()
         return len({entry["day"] for entry in entries}), len(entries)
@@ -1286,6 +1292,16 @@ class SafetyAssistant:
             self.connection.execute(
                 "INSERT INTO settings(key, value) VALUES('grayzone_sheet', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sheet,),
+            )
+
+    def web_app(self) -> str:
+        return self.setting("web_app") or ""
+
+    def set_web_app(self, url: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES('web_app', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (url,),
             )
 
     def backup_users(self) -> set[int]:
@@ -1338,7 +1354,7 @@ class SafetyAssistant:
         digest = hashlib.sha256(raw).hexdigest()[:16]
         message_id, _, saved = (self.setting(key) or "").partition(":")
         if saved == digest or not (message_id or any(
-            data.get(part) for part in ("entries", "contacts", "messages", "members", "sheet")
+            data.get(part) for part in ("entries", "contacts", "messages", "members", "sheet", "web")
         )):
             return
 
@@ -3849,6 +3865,22 @@ class SafetyReplyView(discord.ui.View):
         await switch_alerts(self.bot, interaction)
 
 
+def web_app_answer(assistant, text: str, is_admin) -> str | None:
+    """Answer "웹앱", "웹앱 https://..." and "웹앱 지우기". None for anything else."""
+    match = re.fullmatch(r"/?웹\s*앱(?:\s+(\S+))?", text.strip())
+    if not match:
+        return None
+    wanted, url = match[1], assistant.web_app()
+    if not wanted:
+        return f"🌐 웹 업무일지\n<{url}>" if url else "아직 등록된 웹 업무일지가 없습니다. 관리자가 `웹앱 https://주소`를 보내면 등록됩니다."
+    if wanted != "지우기" and not WEB_APP_RE.fullmatch(wanted):
+        return "⚠️ `웹앱 https://주소`처럼 https로 시작하는 주소만 적어 주세요."
+    if not is_admin():
+        return "웹 업무일지 주소는 관리자만 바꿀 수 있습니다."
+    assistant.set_web_app("" if wanted == "지우기" else wanted)
+    return "웹 업무일지 주소를 지웠습니다." if wanted == "지우기" else "✅ 웹 업무일지를 등록했습니다. `/안전일지`에 **웹으로 쓰기** 버튼이 생깁니다."
+
+
 class SafetyGuideView(discord.ui.LayoutView):
     """The usage card. Buttons share custom_ids with SafetyReplyView, so old cards keep working."""
 
@@ -3912,7 +3944,9 @@ class SafetyGuideView(discord.ui.LayoutView):
                 "`12/22 일지`　그날 일지\n`12/22 짧게`　손으로 쓰기 좋게 줄이기\n`검색 스토퍼`　지난 일지 찾기\n"
                 "`어제 7F 대차 스토퍼 미체결`　어제 일지에 추가"
             ),
-            discord.ui.ActionRow(journal_button, JournalMenuButton("contacts")),
+            discord.ui.ActionRow(journal_button, JournalMenuButton("contacts"), *(
+                [discord.ui.Button(label="웹으로 쓰기", emoji="🌐", url=bot.safety.web_app())] if bot.safety.web_app() else []
+            )),
             line(),
             text(
                 f"### 🔔 평일 알림 · {alerts}\n"

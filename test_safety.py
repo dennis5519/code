@@ -7,7 +7,7 @@ import re
 import time
 import unittest
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from random import Random
 from types import SimpleNamespace
@@ -2147,6 +2147,56 @@ class ShortTextTests(ProgressBase):
             self.assertEqual(safety.requested_short(text, now), day, text)
         for text in ("1번 짧게", "1번 짧게 해줘", "7F 대차 보양 터짐", "12/27 일지", "문구 짧게", "13/45 짧게"):
             self.assertIsNone(safety.requested_short(text, now), text)
+
+
+class WebAppTests(ProgressBase):
+    def test_address_is_set_by_the_admin_and_kept(self):
+        answer = lambda assistant, text, admin: safety.web_app_answer(assistant, text, lambda: admin)
+        self.assertIsNone(answer(self.assistant, "웹앱 화면 앞 대차 스토퍼 미체결", True))
+        self.assertIsNone(answer(self.assistant, "12/28 222", True))
+        self.assertIn("아직 등록된", answer(self.assistant, "웹앱", False))
+        url = "https://my-journal.vercel.app"
+        self.assertIn("관리자만", answer(self.assistant, f"웹앱 {url}", False))
+        for bad in ("http://a.com", "https://a.com@b.com", "https://a", "javascript:x", "https://a.com/?q=1)"):
+            self.assertIn("⚠️", answer(self.assistant, f"웹앱 {bad}", True), bad)
+        self.assertEqual(self.assistant.web_app(), "")
+        self.assertIn("✅", answer(self.assistant, f"웹앱 {url}", True))
+        self.assertIn(url, answer(self.assistant, "웹앱", False))
+        data = json.loads(json.dumps(self.assistant.export_user(1, admin=True)))
+        self.assertNotIn("web", self.assistant.export_user(1))
+        client = SimpleNamespace(safety=self.assistant)
+        urls = lambda: [item.url for item in SafetyGuideView(client, 1).walk_children() if isinstance(item, discord.ui.Button) and item.url]
+        self.assertEqual(urls(), [url])
+        answer(self.assistant, "웹앱 지우기", True)
+        self.assertEqual(urls(), [])
+        self.assistant.import_user(1, data, own_file=True, admin=True)
+        self.assertEqual(self.assistant.web_app(), "")  # 지운 것은 되살리지 않는다.
+        with self.assistant.connection:
+            self.assistant.connection.execute("DELETE FROM settings WHERE key = 'web_app'")
+        self.assistant.import_user(1, data, admin=True)  # 사람이 올린 파일로는 바뀌지 않는다.
+        self.assertEqual(self.assistant.web_app(), "")
+        self.assistant.import_user(1, data, own_file=True, admin=True)
+        self.assertEqual(self.assistant.web_app(), url)
+
+    async def test_web_file_tells_what_was_left_out(self):
+        entry = {"number": 1, "hazard": "전도", "contractor": "OO이엔지", "kind": "현장 부적합", "title": "스토퍼", "inspection": "7F 스토퍼 미체결 확인",
+                 "action": "지도 및 조언", "draft": 0, "improved": 0, "duplicate_of": None, "finder": ""}
+        day = safety.today_kst().strftime("%Y-%m-%d")
+        before = (safety.today_kst() - timedelta(days=1)).strftime("%Y-%m-%d")
+        data = {"format": "safety-journal-1", "entries": [{"day": day, **entry}], "contacts": [], "messages": [], "alerts": [], "collected": []}
+        client = SimpleNamespace(safety=self.assistant, is_admin_id=lambda user_id: False)
+
+        async def send():
+            message = make_message("")
+            raw = json.dumps(data).encode()
+            await ShuffleBot.import_backup(client, message, SimpleNamespace(size=len(raw), read=AsyncMock(return_value=raw)))
+            return message.channel.send.await_args.args[0]
+
+        self.assertNotIn("넣지 않았습니다", await send())
+        data["entries"].append({"day": before, **entry})
+        text = await send()
+        self.assertIn("**1일치 1건**", text)
+        self.assertIn("1건은 이미 일지가 있는 날짜라 넣지 않았습니다", text)
 
 
 class GrayZoneTests(ProgressBase):
